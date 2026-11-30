@@ -116,6 +116,12 @@ def test_sweep_expired_traces_clears_out_of_window_sessions(db_session: Session)
         trace_control_state="kept",
         response_summary="learner kept this summary",
     )
+    kept_ephemeral = _session_row(
+        trace_class="ephemeral",
+        created_at=now - timedelta(days=30),
+        trace_control_state="kept",
+        response_summary="learner kept ephemeral summary",
+    )
     evidence_session = _session_row(
         trace_class="evidence-grade",
         created_at=now - timedelta(days=365),
@@ -127,6 +133,7 @@ def test_sweep_expired_traces_clears_out_of_window_sessions(db_session: Session)
         expired_formative,
         in_window_formative,
         kept_formative,
+        kept_ephemeral,
         evidence_session,
     ):
         db_session.add(row)
@@ -166,6 +173,7 @@ def test_sweep_expired_traces_clears_out_of_window_sessions(db_session: Session)
     db_session.expire_all()
 
     assert counts["ephemeral"].swept == 1
+    assert counts["ephemeral"].kept == 1
     assert counts["formative"].swept == 1
     assert counts["formative"].kept == 1
     assert counts["evidence-grade"].swept == 0
@@ -181,13 +189,21 @@ def test_sweep_expired_traces_clears_out_of_window_sessions(db_session: Session)
 
     stored_in_window = db_session.get(LLMSession, in_window_formative.id)
     stored_kept = db_session.get(LLMSession, kept_formative.id)
+    stored_kept_ephemeral = db_session.get(LLMSession, kept_ephemeral.id)
     stored_evidence = db_session.get(LLMSession, evidence_session.id)
-    assert stored_in_window is not None and stored_kept is not None and stored_evidence is not None
+    assert (
+        stored_in_window is not None
+        and stored_kept is not None
+        and stored_kept_ephemeral is not None
+        and stored_evidence is not None
+    )
     assert stored_in_window.response_summary == "still within the formative window"
     assert stored_kept.response_summary == "learner kept this summary"
+    assert stored_kept_ephemeral.response_summary == "learner kept ephemeral summary"
     assert stored_evidence.response_summary == "evidence-grade summary"
     assert stored_in_window.transcript_deleted_at is None
     assert stored_kept.transcript_deleted_at is None
+    assert stored_kept_ephemeral.transcript_deleted_at is None
     assert stored_evidence.transcript_deleted_at is None
 
     after = _accounting_snapshot(db_session)

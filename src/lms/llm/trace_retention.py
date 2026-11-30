@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -31,6 +31,13 @@ _RETENTION_DAYS: dict[str, str] = {
 }
 
 
+def _as_utc(value: datetime) -> datetime:
+    """Normalize naive or aware timestamps for retention comparisons."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
 def sweep_expired_traces(
     session: Session,
     *,
@@ -53,8 +60,8 @@ def sweep_expired_traces(
         if retention_attr is None:
             continue
         retention_days = getattr(config, retention_attr)
-        expires_at = llm_session.created_at + timedelta(days=retention_days)
-        if now < expires_at:
+        expires_at = _as_utc(llm_session.created_at) + timedelta(days=retention_days)
+        if _as_utc(now) < expires_at:
             continue
         if llm_session.trace_control_state == "kept":
             counts[trace_class] = TraceClassSweepCounts(
