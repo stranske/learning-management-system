@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lms.audit.models import AuditLog
+from lms.evidence.models import Attempt, EvidenceRecord
 from lms.evidence.repository import create_attempt
 from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
 from lms.llm.models import LLMFeedbackEvent, LLMSession
@@ -64,12 +65,31 @@ def _accounting_snapshot(session: Session) -> dict[str, Any]:
         }
         for row in feedback_rows
     }
-    evidence_session_ids = {row.id for row in sessions if row.trace_class == "evidence-grade"}
+    attempt_rows = list(session.scalars(select(Attempt)).all())
+    attempts = {
+        row.id: {
+            "llm_session_id": row.llm_session_id,
+            "response_text": row.response_text,
+            "feedback": dict(row.feedback),
+            "confidence_rating": row.confidence_rating,
+        }
+        for row in attempt_rows
+    }
+    evidence_rows = list(session.scalars(select(EvidenceRecord)).all())
+    evidence = {
+        row.id: {
+            "attempt_id": row.attempt_id,
+            "knowledge_node_id": row.knowledge_node_id,
+            "normalized_score": row.normalized_score,
+        }
+        for row in evidence_rows
+    }
     return {
         "session_costs": session_costs,
         "daily_totals": dict(daily_totals),
         "feedback": feedback,
-        "evidence_session_ids": evidence_session_ids,
+        "attempts": attempts,
+        "evidence": evidence,
     }
 
 
