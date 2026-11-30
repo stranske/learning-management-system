@@ -43,6 +43,8 @@ class ReviewQueueItemRead(BaseModel):
     source_attempt_id: str | None
     source_evidence_record_id: str | None
     decision_log: dict[str, Any]
+    # Scope of the item's knowledge node; None only when the node no longer exists.
+    ownership_scope: OwnershipScope | None
     created_at: datetime
     updated_at: datetime
 
@@ -51,6 +53,7 @@ class ReviewQueueResponse(BaseModel):
     """Review queue response with sustainable-use metadata."""
 
     learner_id: str
+    ownership_scope: OwnershipScope
     daily_cap: int = Field(ge=1)
     backlog_total: int = Field(ge=0)
     returned_count: int = Field(ge=0)

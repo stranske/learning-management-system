@@ -340,9 +340,15 @@ def learner_reviews_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
     daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the canonical learner review route."""
-    return _review_surface(session=session, learner_id=learner_id, daily_cap=daily_cap)
+    return _review_surface(
+        session=session,
+        learner_id=learner_id,
+        daily_cap=daily_cap,
+        ownership_scope=ownership_scope,
+    )
 
 
 @router.get("/app/learner/review", response_class=HTMLResponse)
@@ -350,9 +356,15 @@ def learner_review_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
     daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy learner review route for compatibility."""
-    return _review_surface(session=session, learner_id=learner_id, daily_cap=daily_cap)
+    return _review_surface(
+        session=session,
+        learner_id=learner_id,
+        daily_cap=daily_cap,
+        ownership_scope=ownership_scope,
+    )
 
 
 @router.get("/review", response_class=HTMLResponse)
@@ -360,9 +372,15 @@ def review_surface_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
     daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy Review route for compatibility."""
-    return _review_surface(session=session, learner_id=learner_id, daily_cap=daily_cap)
+    return _review_surface(
+        session=session,
+        learner_id=learner_id,
+        daily_cap=daily_cap,
+        ownership_scope=ownership_scope,
+    )
 
 
 @router.post("/app/learner/reviews/{review_queue_item_id}/complete")
@@ -411,11 +429,14 @@ async def complete_review_from_ui_route(
     )
 
 
-def _review_surface(*, session: Session, learner_id: str, daily_cap: int) -> str:
+def _review_surface(
+    *, session: Session, learner_id: str, daily_cap: int, ownership_scope: OwnershipScope
+) -> str:
     """Return a mobile-friendly Review surface with scheduler reason codes."""
     overview = get_review_queue_overview(
         session,
         learner_id=learner_id,
+        scope=ownership_scope,
         settings=SchedulerSettings(daily_cap=daily_cap),
     )
     schedules = list_review_schedules(session, learner_id=learner_id, limit=50)
@@ -1111,7 +1132,7 @@ def _dashboard_surface(
         for goal in goals
     }
     mastery = mastery_estimates_for_learner(session, learner_id, scope=ownership_scope)
-    review = get_review_queue_overview(session, learner_id=learner_id)
+    review = get_review_queue_overview(session, learner_id=learner_id, scope=ownership_scope)
     actions = list_feedback_actions(session, learner_id=learner_id, status="open")
     evidence = _recent_evidence(session, learner_id=learner_id)
     targets = list_capability_targets(session, learner_id=learner_id)

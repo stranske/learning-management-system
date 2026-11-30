@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
+from tests.knowledge_nodes import add_knowledge_nodes
 
 from lms.auth.models import utc_now
 from lms.scheduling.models import ReviewQueueItem
@@ -36,6 +37,7 @@ def test_review_queue_displays_reason_codes(
                 ),
             ]
         )
+        add_knowledge_nodes(session, "node-1", "node-2")
         session.commit()
 
     response = client.get("/review?learner_id=learner-1&daily_cap=10")

@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 
 from lms.auth.models import utc_now
 from lms.evidence.models import Attempt, EvidenceRecord
-from lms.graphs.models import KnowledgeNode
+from lms.graphs.models import OWNERSHIP_SCOPES, KnowledgeNode
 from lms.prompts.models import Prompt
 from lms.scheduling import fsrs_engine
 from lms.scheduling.card_state import advance_card_state, get_or_seed_card_state
@@ -39,6 +39,7 @@ from lms.scheduling.repository import (
     get_or_create_review_policy,
     list_remediation_triggers,
 )
+from lms.scheduling.schemas import OwnershipScope
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,7 @@ class ReviewQueueOverview:
     backlog_total: int
     daily_cap: int
     backlog_note: str
+    ownership_scope: OwnershipScope
 
 
 def apply_remediation_triggers(
@@ -307,20 +309,26 @@ def _count_prior_successful_reviews(
     return int(session.scalar(statement) or 0)
 
 
-def _pending_queue_statement(*, learner_id: str) -> Any:
-    """Return the standard pending queue statement ordered by scheduler priority."""
-    return (
-        select(ReviewQueueItem)
-        .where(
-            ReviewQueueItem.learner_id == learner_id,
-            ReviewQueueItem.status == "pending",
-        )
-        .order_by(
-            case((ReviewQueueItem.reason_code == "stale", 1), else_=0),
-            ReviewQueueItem.due_at.asc(),
-            ReviewQueueItem.priority.desc(),
-            ReviewQueueItem.id,
-        )
+def _pending_queue_statement(*, learner_id: str, scope: OwnershipScope | None) -> Any:
+    """Return the standard pending queue statement ordered by scheduler priority.
+
+    ``scope`` is required so every caller states its ownership boundary; ``None``
+    is reserved for learner-wide queue maintenance (pause, stale, resume ramp),
+    never for learner-facing reads.
+    """
+    statement = select(ReviewQueueItem).where(
+        ReviewQueueItem.learner_id == learner_id,
+        ReviewQueueItem.status == "pending",
+    )
+    if scope is not None:
+        statement = statement.join(
+            KnowledgeNode, KnowledgeNode.id == ReviewQueueItem.knowledge_node_id
+        ).where(KnowledgeNode.ownership_scope == scope)
+    return statement.order_by(
+        case((ReviewQueueItem.reason_code == "stale", 1), else_=0),
+        ReviewQueueItem.due_at.asc(),
+        ReviewQueueItem.priority.desc(),
+        ReviewQueueItem.id,
     )
 
 
@@ -347,7 +355,7 @@ def freeze_due_items_for_pause(
 
     items = list(
         session.scalars(
-            _pending_queue_statement(learner_id=learner_id).where(
+            _pending_queue_statement(learner_id=learner_id, scope=None).where(
                 ReviewQueueItem.due_at <= pause_until,
                 ReviewQueueItem.reason_code != "stale",
             )
@@ -384,7 +392,7 @@ def mark_stale_queue_items(
     stale_before = decision_now - timedelta(days=stale_after_days)
     items = list(
         session.scalars(
-            _pending_queue_statement(learner_id=learner_id).where(
+            _pending_queue_statement(learner_id=learner_id, scope=None).where(
                 ReviewQueueItem.due_at < stale_before,
                 ReviewQueueItem.reason_code.in_(("new-learning", "due-review", "overdue")),
             )
@@ -426,7 +434,7 @@ def apply_resume_ramp(
     decision_now = now or utc_now()
     due_items = list(
         session.scalars(
-            _pending_queue_statement(learner_id=learner_id).where(
+            _pending_queue_statement(learner_id=learner_id, scope=None).where(
                 ReviewQueueItem.due_at <= decision_now,
                 ReviewQueueItem.reason_code != "stale",
             )
@@ -458,28 +466,24 @@ def get_review_queue_overview(
     session: Session,
     *,
     learner_id: str,
+    scope: OwnershipScope,
     settings: SchedulerSettings | None = None,
     now: datetime | None = None,
 ) -> ReviewQueueOverview:
-    """Return a capped pending queue view without mutating persisted queue state."""
+    """Return one scope's capped pending queue view without mutating queue state.
+
+    Both ``backlog_total`` and the ``daily_cap`` slice are computed after the
+    ownership-scope filter, so one scope's load never spends the other's cap.
+    """
+    if scope not in OWNERSHIP_SCOPES:
+        raise ValueError(f"unknown ownership scope {scope!r}; expected one of {OWNERSHIP_SCOPES}")
     scheduler_settings = settings or SchedulerSettings()
+    pending = _pending_queue_statement(learner_id=learner_id, scope=scope)
 
     backlog_total = int(
-        session.scalar(
-            select(func.count())
-            .select_from(ReviewQueueItem)
-            .where(
-                ReviewQueueItem.learner_id == learner_id,
-                ReviewQueueItem.status == "pending",
-            )
-        )
-        or 0
+        session.scalar(select(func.count()).select_from(pending.order_by(None).subquery())) or 0
     )
-    items = list(
-        session.scalars(
-            _pending_queue_statement(learner_id=learner_id).limit(scheduler_settings.daily_cap)
-        )
-    )
+    items = list(session.scalars(pending.limit(scheduler_settings.daily_cap)))
     backlog_note = (
         f"{backlog_total} pending item(s); showing up to "
         f"{scheduler_settings.daily_cap} today. The total is informational, not an "
@@ -490,6 +494,7 @@ def get_review_queue_overview(
         backlog_total=backlog_total,
         daily_cap=scheduler_settings.daily_cap,
         backlog_note=backlog_note,
+        ownership_scope=scope,
     )
 
 

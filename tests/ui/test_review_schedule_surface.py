@@ -6,6 +6,7 @@ from datetime import timedelta
 
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
+from tests.knowledge_nodes import add_knowledge_nodes
 
 from lms.auth.models import utc_now
 from lms.evidence.models import Attempt
@@ -110,6 +111,7 @@ def test_review_surface_shows_schedule_and_decision_reason(
             decision_log={"rule": "first_success"},
         )
         session.add_all([prompt, attempt, policy, queue_item, remediation_item, schedule, decision])
+        add_knowledge_nodes(session, "node-review")
         session.commit()
 
     response = client.get("/app/learner/reviews?learner_id=learner-1&daily_cap=10")
@@ -165,6 +167,7 @@ def test_review_surface_handles_empty_and_blocked_states(
                 ),
             ]
         )
+        add_knowledge_nodes(session, "node-blocked")
         session.commit()
 
     blocked_response = client.get("/app/learner/reviews?learner_id=learner-2")

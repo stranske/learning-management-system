@@ -41,13 +41,16 @@ from lms.scheduling.repository import (
 )
 from lms.scheduling.service import (
     SUCCESS_INTERVALS_DAYS,
+    SchedulerSettings,
     _classify_signal,
     _conservative_signal,
     _success_interval_days,
+    get_review_queue_overview,
     schedule_from_attempt,
     seed_new_learning_item,
 )
 from lms.settings import Settings, get_settings
+from tests.knowledge_nodes import add_knowledge_nodes
 
 
 def _make_attempt(
@@ -275,9 +278,10 @@ def test_list_review_queue_orders_by_due_then_priority(db_session: Session) -> N
     fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
     schedule_from_attempt(db_session, attempt=attempt_a, evidence_record=evidence_a, now=fixed_now)
     schedule_from_attempt(db_session, attempt=attempt_b, evidence_record=evidence_b, now=fixed_now)
+    add_knowledge_nodes(db_session, "node-a", "node-b")
     db_session.commit()
 
-    items = list_review_queue_for_learner(db_session, learner_id="learner-x")
+    items = list_review_queue_for_learner(db_session, learner_id="learner-x", scope="personal")
     assert [item.reason_code for item in items] == ["remediation", "due-review"]
 
 
@@ -367,6 +371,7 @@ def test_queue_repository_rejects_invalid_values_without_rollback(
         "due_at": utc_now(),
         "decision_log": {"rule": "test"},
     }
+    add_knowledge_nodes(db_session, "node-validation")
     existing = create_review_queue_item(db_session, **arguments)
     with pytest.raises(ValueError, match=message):
         create_review_queue_item(db_session, **(arguments | invalid))
@@ -374,13 +379,20 @@ def test_queue_repository_rejects_invalid_values_without_rollback(
     assert db_session.is_active
     assert not db_session.new
     assert not db_session.dirty
-    assert list_review_queue_for_learner(db_session, learner_id="learner-validation") == [existing]
+    assert list_review_queue_for_learner(
+        db_session, learner_id="learner-validation", scope="personal"
+    ) == [existing]
     valid = create_review_queue_item(db_session, **arguments)
     db_session.commit()
     db_session.refresh(existing)
     db_session.refresh(valid)
     assert existing.decision_log == {"rule": "test"}
-    assert count_review_queue_for_learner(db_session, learner_id="learner-validation") == 2
+    assert (
+        count_review_queue_for_learner(
+            db_session, learner_id="learner-validation", scope="personal"
+        )
+        == 2
+    )
 
 
 @pytest.mark.parametrize("reason_code", REASON_CODES)
@@ -479,6 +491,7 @@ def test_review_queue_endpoint_returns_items_with_reasons() -> None:
                 priority=0.5,
                 status="completed",
             )
+        add_knowledge_nodes(session, "node-api", *(f"completed-node-{i}" for i in range(3)))
         session.commit()
     finally:
         session.close()
@@ -747,11 +760,14 @@ def test_list_review_queue_returns_all_statuses_when_status_is_none(
     item_a = schedule_from_attempt(db_session, attempt=attempt_a, evidence_record=evidence_a)
     item_b = schedule_from_attempt(db_session, attempt=attempt_b, evidence_record=evidence_b)
     item_a.status = "completed"
+    add_knowledge_nodes(db_session, "node-ns-a", "node-ns-b")
     db_session.flush()
 
-    all_items = list_review_queue_for_learner(db_session, learner_id="learner-ns", status=None)
+    all_items = list_review_queue_for_learner(
+        db_session, learner_id="learner-ns", scope="personal", status=None
+    )
     pending_only = list_review_queue_for_learner(
-        db_session, learner_id="learner-ns", status="pending"
+        db_session, learner_id="learner-ns", scope="personal", status="pending"
     )
 
     assert len(all_items) == 2
@@ -772,12 +788,14 @@ def test_filtered_review_queue_backlog_total_counts_beyond_limit(
             knowledge_node_id=f"node-{index}",
             now=fixed_now + timedelta(minutes=index),
         ).status = "completed"
+    add_knowledge_nodes(db_session, *(f"node-{index}" for index in range(3)))
     db_session.commit()
 
     assert (
         count_review_queue_for_learner(
             db_session,
             learner_id="learner-completed",
+            scope="personal",
             status="completed",
         )
         == 3
@@ -844,3 +862,100 @@ def test_schedule_from_attempt_rejects_unlinked_evidence(db_session: Session) ->
 
     with pytest.raises(ValueError, match="does not belong to attempt"):
         schedule_from_attempt(db_session, attempt=attempt, evidence_record=evidence)
+
+
+def _seed_mixed_scope_queue(session: Session) -> dict[str, list[str]]:
+    """One learner with pending and completed items in both ownership scopes."""
+    learner_id = "learner-scope"
+    add_knowledge_nodes(session, "personal-node-1", "personal-node-2", scope="personal")
+    add_knowledge_nodes(
+        session, "institutional-node-1", "institutional-node-2", scope="institutional"
+    )
+    base = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    pending: dict[str, list[str]] = {"personal": [], "institutional": []}
+    # Institutional items are due first so a scope-blind daily_cap=1 slice would pick one.
+    for index, (node_id, scope, status) in enumerate(
+        [
+            ("institutional-node-1", "institutional", "pending"),
+            ("institutional-node-2", "institutional", "completed"),
+            ("personal-node-1", "personal", "pending"),
+            ("personal-node-2", "personal", "completed"),
+        ]
+    ):
+        item = create_review_queue_item(
+            session,
+            learner_id=learner_id,
+            knowledge_node_id=node_id,
+            reason_code="due-review",
+            reason_explanation=f"{scope} review",
+            due_at=base + timedelta(minutes=index),
+            decision_log={"rule": "test-scope"},
+            status=status,
+        )
+        if status == "pending":
+            pending[scope].append(item.id)
+    session.commit()
+    return pending
+
+
+@pytest.mark.parametrize("scope", ["personal", "institutional"])
+def test_list_and_count_review_queue_are_scope_pure(db_session: Session, scope: str) -> None:
+    """List and count return only the requested scope's nodes, pending or not."""
+    pending = _seed_mixed_scope_queue(db_session)
+
+    items = list_review_queue_for_learner(db_session, learner_id="learner-scope", scope=scope)
+    all_items = list_review_queue_for_learner(
+        db_session, learner_id="learner-scope", scope=scope, status=None
+    )
+
+    assert [item.id for item in items] == pending[scope]
+    assert {item.knowledge_node_id.split("-node-")[0] for item in all_items} == {scope}
+    assert len(all_items) == 2
+    assert count_review_queue_for_learner(db_session, learner_id="learner-scope", scope=scope) == 1
+    assert (
+        count_review_queue_for_learner(
+            db_session, learner_id="learner-scope", scope=scope, status=None
+        )
+        == 2
+    )
+
+
+@pytest.mark.parametrize("scope", ["personal", "institutional"])
+def test_review_queue_overview_backlog_and_cap_are_scope_pure(
+    db_session: Session, scope: str
+) -> None:
+    """backlog_total and the daily_cap=1 slice never include the other scope."""
+    pending = _seed_mixed_scope_queue(db_session)
+
+    overview = get_review_queue_overview(
+        db_session,
+        learner_id="learner-scope",
+        scope=scope,
+        settings=SchedulerSettings(daily_cap=1),
+    )
+
+    assert overview.backlog_total == 1
+    assert overview.ownership_scope == scope
+    assert [item.id for item in overview.items] == pending[scope]
+
+
+def test_review_queue_reads_require_scope(db_session: Session) -> None:
+    """Omitting scope is a TypeError; an unknown scope is a ValueError, not an empty read."""
+    _seed_mixed_scope_queue(db_session)
+
+    with pytest.raises(TypeError):
+        list_review_queue_for_learner(db_session, learner_id="learner-scope")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        count_review_queue_for_learner(db_session, learner_id="learner-scope")  # type: ignore[call-arg]
+    with pytest.raises(ValueError, match="unknown ownership scope"):
+        list_review_queue_for_learner(
+            db_session, learner_id="learner-scope", scope="firm"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="unknown ownership scope"):
+        count_review_queue_for_learner(
+            db_session, learner_id="learner-scope", scope="firm"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="unknown ownership scope"):
+        get_review_queue_overview(
+            db_session, learner_id="learner-scope", scope="firm"  # type: ignore[arg-type]
+        )
