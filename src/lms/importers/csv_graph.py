@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from lms.graphs.models import KNOWLEDGE_TYPES, NODE_STATUSES, OWNERSHIP_SCOPES
+from lms.graphs.models import KNOWLEDGE_TYPES, NODE_STATUSES, OWNERSHIP_SCOPES, KnowledgeNode
 from lms.graphs.repository import create_knowledge_edge, create_knowledge_node
-from lms.sources.repository import create_source_reference
+from lms.sources.models import SourceReference
+from lms.sources.repository import NoteResolver, UnresolvedNote, create_source_reference
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "title",
@@ -173,7 +175,7 @@ def _load_rows(csv_file: TextIO) -> list[CsvGraphRow]:
     rows: list[CsvGraphRow] = []
     seen_keys: set[tuple[str, str]] = set()
     for row_number, raw_row in enumerate(reader, start=2):
-        normalized = {key: (value or "").strip() for key, value in raw_row.items() if key}
+        normalized = _normalize_row(raw_row)
         row = CsvGraphRow(
             row_number=row_number,
             title=_require_cell(normalized, "title", row_number),
@@ -272,5 +274,81 @@ def _node_key(scope: str, title: str) -> tuple[str, str]:
     return (scope.casefold(), title.casefold())
 
 
+def _normalize_row(raw_row: dict[str, str | None]) -> dict[str, str]:
+    return {key: (value or "").strip() for key, value in raw_row.items() if key}
+
+
 def _row_content(row: CsvGraphRow) -> str:
-    return json.dumps(row.raw, sort_keys=True, separators=(",", ":"))
+    return _raw_row_content(row.raw)
+
+
+def _raw_row_content(raw: dict[str, str]) -> str:
+    return json.dumps(raw, sort_keys=True, separators=(",", ":"))
+
+
+def build_csv_note_resolver(
+    session: Session,
+    *,
+    base_path: str | Path | None = None,
+) -> NoteResolver:
+    """Return a drift-scan resolver that re-reads CSV-imported rows from disk.
+
+    The reference's ``stable_locator`` is the row's citation (for example
+    ``outline.csv``), not the import file, so the row is found through the
+    ``KnowledgeNode`` the importer created: ``imported_from`` names the file and
+    ``(ownership_scope, title)`` -- the importer's ``_node_key`` -- names the row.
+    The resolver returns ``_row_content`` of the current row so the hash contract
+    matches import time. Missing files, missing rows, duplicate matches and
+    references with no imported node return ``UnresolvedNote``.
+    """
+    rows_by_path: dict[
+        Path, dict[tuple[str, str], list[dict[str, str]]] | UnresolvedNote
+    ] = {}
+
+    def _rows(path: Path) -> dict[tuple[str, str], list[dict[str, str]]] | UnresolvedNote:
+        if path not in rows_by_path:
+            try:
+                with path.open(newline="", encoding="utf-8") as csv_file:
+                    index: dict[tuple[str, str], list[dict[str, str]]] = {}
+                    for raw_row in csv.DictReader(csv_file):
+                        raw = _normalize_row(raw_row)
+                        key = _node_key(raw.get("ownership_scope", ""), raw.get("title", ""))
+                        index.setdefault(key, []).append(raw)
+                    rows_by_path[path] = index
+            except FileNotFoundError:
+                rows_by_path[path] = UnresolvedNote(f"import file not found: {path}")
+            except (OSError, UnicodeDecodeError, csv.Error) as exc:
+                rows_by_path[path] = UnresolvedNote(f"import file unreadable: {path}: {exc}")
+        return rows_by_path[path]
+
+    def resolve(reference: SourceReference) -> str | UnresolvedNote:
+        nodes = list(
+            session.scalars(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.source_reference_id == reference.id,
+                    KnowledgeNode.imported_from.is_not(None),
+                )
+            )
+        )
+        identities = {
+            (node.imported_from, _node_key(node.ownership_scope, node.title)) for node in nodes
+        }
+        if not identities:
+            return UnresolvedNote("no CSV-imported node references this source")
+        if len(identities) > 1:
+            return UnresolvedNote("source is linked to more than one imported row")
+        ((imported_from, key),) = identities
+        path = Path(imported_from or "")
+        if not path.is_absolute() and base_path is not None:
+            path = Path(base_path) / path
+        rows = _rows(path)
+        if isinstance(rows, UnresolvedNote):
+            return rows
+        matches = rows.get(key, [])
+        if not matches:
+            return UnresolvedNote(f"row {key!r} not found in {path}")
+        if len(matches) > 1:
+            return UnresolvedNote(f"row {key!r} matches {len(matches)} rows in {path}")
+        return _raw_row_content(matches[0])
+
+    return resolve

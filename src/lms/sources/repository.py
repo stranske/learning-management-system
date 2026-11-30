@@ -33,7 +33,19 @@ _LINE_RANGE_PATTERN = re.compile(r"^(?:L|lines?:)?(?P<start>\d+)(?:[-:](?:L)?(?P
 # is injected by the caller (default: none -> reported as an explicit reason
 # rather than silently skipped).
 UrlFetcher = Callable[[str], "str | bytes"]
-NoteResolver = Callable[[SourceReference], "str | bytes | None"]
+NoteResolver = Callable[[SourceReference], "str | bytes | UnresolvedNote | None"]
+
+
+@dataclass(frozen=True)
+class UnresolvedNote:
+    """Marker a ``NoteResolver`` returns when it cannot re-derive a note.
+
+    Distinct from content so the scan counts the reference as ``unresolved``
+    (missing backing file, missing row, ambiguous match, no backing record)
+    instead of marking it current or folding it into ``skipped``.
+    """
+
+    reason: str
 
 
 class SourceReferenceInUseError(ValueError):
@@ -46,8 +58,10 @@ class DriftScanSummary:
 
     The non-scanned references are split into explicit reasons so an operator can
     tell a genuine coverage gap (``unsupported_pdf`` / ``unsupported_kindle``)
-    from a deferred-this-run no-op (``skipped`` for unresolved ``internal-note``
-    references, ``network_skipped`` for ``url`` references when network is off).
+    from a deferred-this-run no-op (``skipped`` for ``internal-note`` references
+    when no resolver is wired in, ``network_skipped`` for ``url`` references when
+    network is off). ``unresolved`` counts ``internal-note`` references a wired
+    resolver could not re-derive; their stored drift status is left untouched.
     """
 
     scanned: int
@@ -58,6 +72,7 @@ class DriftScanSummary:
     unsupported_pdf: int = 0
     unsupported_kindle: int = 0
     network_skipped: int = 0
+    unresolved: int = 0
 
 
 def compute_source_hash(
@@ -322,13 +337,14 @@ def scan_source_references(
 
     ``markdown-file`` references are re-hashed from disk. ``internal-note``
     references are re-hashed when a ``note_resolver`` is supplied (their content
-    is not persisted on the model). ``url`` references are fetched and re-hashed
+    is not persisted on the model); a resolver returning ``UnresolvedNote`` (or
+    ``None``) counts the reference as ``unresolved`` and never as current. ``url`` references are fetched and re-hashed
     only when ``allow_network`` is true and a ``url_fetcher`` is provided, keeping
     the default scan hermetic. ``pdf-passage`` and ``kindle-highlight`` are
     reported as explicitly unsupported rather than silently skipped.
     """
     scanned = current = stale = missing = skipped = 0
-    unsupported_pdf = unsupported_kindle = network_skipped = 0
+    unsupported_pdf = unsupported_kindle = network_skipped = unresolved = 0
     references = list(session.scalars(select(SourceReference).order_by(SourceReference.id)))
     for reference in references:
         source_type = reference.source_type
@@ -349,11 +365,16 @@ def scan_source_references(
             else:
                 new_status = "current" if new_hash == reference.content_hash else "stale"
         elif source_type == "internal-note":
-            content = note_resolver(reference) if note_resolver is not None else None
-            if content is None:
-                # No resolver wired in (or it could not re-derive the note):
-                # an explicit, reportable reason -- not a silent skip.
+            if note_resolver is None:
+                # No resolver wired in: an explicit, reportable reason -- not a
+                # silent skip.
                 skipped += 1
+                continue
+            content = note_resolver(reference)
+            if content is None or isinstance(content, UnresolvedNote):
+                # The resolver could not re-derive the note. The hash stored at
+                # import is not current content, so leave drift_status alone.
+                unresolved += 1
                 continue
             new_hash = compute_source_hash_for_reference(
                 source_type=source_type,
@@ -424,6 +445,7 @@ def scan_source_references(
         unsupported_pdf=unsupported_pdf,
         unsupported_kindle=unsupported_kindle,
         network_skipped=network_skipped,
+        unresolved=unresolved,
     )
 
 

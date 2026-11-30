@@ -3,21 +3,27 @@
 from __future__ import annotations
 
 import json
+import urllib.request
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
 import lms.__main__ as lms_main
-from lms.importers.csv_graph import CsvGraphImportError
+from lms.demo_seed import seed_minimum_demo
+from lms.graphs.models import KnowledgeNode
+from lms.importers.csv_graph import CsvGraphImportError, import_csv_graph
 from lms.llm.client import LLMClient
 from lms.llm.config import DEFAULT_MODE_MODELS
 from lms.llm.eval_sets import EvalSetEntry, ReplayOutcome, replay_eval_set
 from lms.llm.exceptions import BudgetExceeded
-from lms.sources.repository import DriftScanSummary
+from lms.sources.models import SourceReference
+from lms.sources.repository import DriftScanSummary, create_source_reference
 
 
 def test_main_starts_uvicorn(monkeypatch: Any) -> None:
@@ -358,8 +364,10 @@ def test_source_references_scan_drift_prints_per_reason_breakdown(
     )
     calls: list[dict[str, object]] = []
 
-    def fake_scan(session: object, *, base_path: object, actor_id: str) -> DriftScanSummary:
-        calls.append({"actor_id": actor_id, "base_path": base_path})
+    def fake_scan(
+        session: object, *, base_path: object, actor_id: str, **kwargs: object
+    ) -> DriftScanSummary:
+        calls.append({"actor_id": actor_id, "base_path": base_path, **kwargs})
         return fake_summary
 
     monkeypatch.setattr(lms_main, "session_scope", lambda: _FakeSessionContext())
@@ -380,7 +388,209 @@ def test_source_references_scan_drift_prints_per_reason_breakdown(
     assert "unsupported_pdf=1" in out
     assert "unsupported_kindle=1" in out
     assert "network_skipped=3" in out
+    assert "unresolved=0" in out
     assert calls[0]["actor_id"] == "user:bob"
+    assert calls[0]["allow_network"] is False
+    assert calls[0]["url_fetcher"] is None
+
+
+class _RealSessionContext:
+    def __init__(self, session: Session) -> None:
+        self.session = session
+
+    def __enter__(self) -> Session:
+        return self.session
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.session.commit()
+
+
+_SCAN_CSV_HEADER = (
+    "title,knowledge_type,prerequisites,ownership_scope,status,source_locator,"
+    "source_range,description"
+)
+_SCAN_CSV_ROWS = [
+    "Probability Basics,conceptual,,personal,draft,outline.csv,row 2,Core terms",
+    "Bayes Rule,procedural,Probability Basics,personal,draft,outline.csv,row 3,Apply Bayes",
+]
+
+
+def _run_scan_drift(
+    monkeypatch: Any,
+    capsys: pytest.CaptureFixture[str],
+    db_session: Session,
+    *extra_args: str,
+) -> str:
+    monkeypatch.setattr(lms_main, "session_scope", lambda: _RealSessionContext(db_session))
+    monkeypatch.setattr("sys.argv", ["lms", "source-references", "scan-drift", *extra_args])
+    lms_main.main()
+    return capsys.readouterr().out.strip()
+
+
+def test_scan_drift_cli_marks_edited_csv_row_stale(
+    monkeypatch: Any,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    db_session: Session,
+) -> None:
+    """Editing one row of the real import file yields stale=1 through the CLI."""
+    csv_path = tmp_path / "graph.csv"
+    csv_path.write_text("\n".join([_SCAN_CSV_HEADER, *_SCAN_CSV_ROWS]), encoding="utf-8")
+    import_csv_graph(db_session, csv_path, actor_id="user:alice")
+    db_session.commit()
+    csv_path.write_text(
+        "\n".join(
+            [
+                _SCAN_CSV_HEADER,
+                _SCAN_CSV_ROWS[0],
+                _SCAN_CSV_ROWS[1].replace("Apply Bayes", "Use Bayes"),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    out = _run_scan_drift(monkeypatch, capsys, db_session, "--base-path", str(tmp_path))
+
+    assert "stale=1" in out
+    assert "current=1" in out
+    assert "skipped=0" in out
+    assert "unresolved=0" in out
+    node = db_session.query(KnowledgeNode).filter_by(title="Bayes Rule").one()
+    reference = db_session.get(SourceReference, node.source_reference_id)
+    assert reference is not None
+    assert reference.stable_locator == "outline.csv"
+    assert reference.drift_status == "stale"
+
+
+def test_scan_drift_cli_reports_demo_seed_references_unresolved(
+    monkeypatch: Any, capsys: pytest.CaptureFixture[str], db_session: Session
+) -> None:
+    seed_minimum_demo(db_session)
+    db_session.commit()
+
+    out = _run_scan_drift(monkeypatch, capsys, db_session)
+
+    assert "unresolved=10" in out
+    assert "current=0" in out
+    assert "skipped=0" in out
+
+
+def test_fetch_url_rejects_unsupported_scheme() -> None:
+    with pytest.raises(ValueError, match="unsupported url scheme"):
+        lms_main._fetch_url("ftp://example.org/source")
+
+
+def test_fetch_url_accepts_mixed_case_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[tuple[str, int | None]] = []
+
+    class _FakeResponse:
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"<html>mixed</html>"
+
+    def fake_open(url: str, timeout: int | None = None) -> _FakeResponse:
+        opened.append((url, timeout))
+        return _FakeResponse()
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *handlers: SimpleNamespace(open=fake_open),
+    )
+
+    body = lms_main._fetch_url("HTTPS://example.org/Source")
+    assert body == b"<html>mixed</html>"
+    assert opened == [("HTTPS://example.org/Source", lms_main.URL_FETCH_TIMEOUT_SECONDS)]
+
+
+def test_fetch_url_returns_transport_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeResponse:
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"payload"
+
+    def fake_open(url: str, timeout: int | None = None) -> _FakeResponse:
+        assert timeout == lms_main.URL_FETCH_TIMEOUT_SECONDS
+        return _FakeResponse()
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *handlers: SimpleNamespace(open=fake_open),
+    )
+
+    assert lms_main._fetch_url("https://example.org/source") == b"payload"
+
+
+def test_fetch_url_redirect_handler_rejects_non_http_target() -> None:
+    handler = lms_main._HttpOnlyRedirectHandler()
+    request = urllib.request.Request("https://example.org/start")
+    with pytest.raises(ValueError, match="redirect"):
+        handler.redirect_request(
+            request,
+            BytesIO(b""),
+            302,
+            "Found",
+            {},
+            "ftp://example.org/elsewhere",
+        )
+
+
+def test_fetch_url_redirect_handler_allows_http_to_https() -> None:
+    handler = lms_main._HttpOnlyRedirectHandler()
+    request = urllib.request.Request("http://example.org/start")
+    redirected = handler.redirect_request(
+        request,
+        BytesIO(b""),
+        302,
+        "Found",
+        {},
+        "https://example.org/destination",
+    )
+    assert redirected is not None
+    assert redirected.full_url == "https://example.org/destination"
+
+
+def test_scan_drift_cli_url_network_is_opt_in(
+    monkeypatch: Any, capsys: pytest.CaptureFixture[str], db_session: Session
+) -> None:
+    """Default run never fetches; --allow-network uses the (stubbed) fetcher."""
+    fetched: list[str] = []
+
+    def _stub_fetch(url: str) -> bytes:
+        fetched.append(url)
+        return b"<html>v2</html>"
+
+    monkeypatch.setattr(lms_main, "_fetch_url", _stub_fetch)
+    reference = create_source_reference(
+        db_session,
+        source_type="url",
+        stable_locator="https://example.org/source",
+        content="<html>v1</html>",
+        actor_id="user:alice",
+    )
+    db_session.commit()
+
+    out = _run_scan_drift(monkeypatch, capsys, db_session)
+    assert "network_skipped=1" in out
+    assert "stale=0" in out
+    assert fetched == []
+
+    out = _run_scan_drift(monkeypatch, capsys, db_session, "--allow-network")
+    assert "network_skipped=0" in out
+    assert "stale=1" in out
+    assert fetched == ["https://example.org/source"]
+    assert reference.drift_status == "stale"
 
 
 @pytest.mark.parametrize(

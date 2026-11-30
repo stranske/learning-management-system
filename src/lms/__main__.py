@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import urllib.request
+from http.client import HTTPMessage
 from pathlib import Path
+from typing import IO
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -18,7 +22,11 @@ from lms.demo import (
 )
 from lms.demo_seed import seed_minimum_demo
 from lms.export_import import ExportImportError, export_jsonl, export_to_path, import_jsonl
-from lms.importers.csv_graph import CsvGraphImportError, import_csv_graph
+from lms.importers.csv_graph import (
+    CsvGraphImportError,
+    build_csv_note_resolver,
+    import_csv_graph,
+)
 from lms.importers.markdown import import_markdown_notes
 from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
 from lms.llm.budgets import DailyBudgetTracker
@@ -31,6 +39,39 @@ from lms.llm.trace_retention import sweep_expired_traces
 from lms.research_registry import ResearchRegistryError, load_registry
 from lms.settings import get_settings
 from lms.sources.repository import scan_source_references
+
+URL_FETCH_TIMEOUT_SECONDS = 30
+
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if urlparse(newurl).scheme.lower() not in _ALLOWED_URL_SCHEMES:
+            raise ValueError(f"unsupported url scheme for drift scan redirect: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _fetch_url(url: str) -> bytes:
+    """Fetch a url reference body for drift scanning (only with --allow-network)."""
+    if urlparse(url).scheme.lower() not in _ALLOWED_URL_SCHEMES:
+        raise ValueError(f"unsupported url scheme for drift scan: {url!r}")
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        _HttpOnlyRedirectHandler(),
+    )
+    with opener.open(url, timeout=URL_FETCH_TIMEOUT_SECONDS) as response:  # noqa: S310
+        body: bytes = response.read()
+        return body
 
 
 def main() -> None:
@@ -59,8 +100,9 @@ def main() -> None:
     scan_parser = source_subparsers.add_parser(
         "scan-drift",
         help=(
-            "refresh drift status for markdown-file references (and report "
-            "per-type coverage for the other source types) as current/stale/missing"
+            "refresh drift status for markdown-file and CSV-imported internal-note "
+            "references (url references with --allow-network) as current/stale/missing, "
+            "and report per-type coverage for the rest"
         ),
     )
     scan_parser.add_argument(
@@ -73,6 +115,11 @@ def main() -> None:
         "--actor-id",
         default="system:drift-scan",
         help="actor id recorded in audit events created by the scan",
+    )
+    scan_parser.add_argument(
+        "--allow-network",
+        action="store_true",
+        help="fetch url references over the network to re-hash them (off by default)",
     )
     authoring_assist_parser = subparsers.add_parser(
         "authoring-assist",
@@ -387,6 +434,9 @@ def main() -> None:
                     session,
                     base_path=args.base_path,
                     actor_id=args.actor_id,
+                    allow_network=args.allow_network,
+                    url_fetcher=_fetch_url if args.allow_network else None,
+                    note_resolver=build_csv_note_resolver(session, base_path=args.base_path),
                 )
             print(
                 "source reference drift scan: "
@@ -395,6 +445,7 @@ def main() -> None:
                 f"stale={drift_summary.stale} "
                 f"missing={drift_summary.missing} "
                 f"skipped={drift_summary.skipped} "
+                f"unresolved={drift_summary.unresolved} "
                 f"unsupported_pdf={drift_summary.unsupported_pdf} "
                 f"unsupported_kindle={drift_summary.unsupported_kindle} "
                 f"network_skipped={drift_summary.network_skipped}"
