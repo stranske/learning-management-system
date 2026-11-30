@@ -13,7 +13,7 @@ from lms.audit.models import AuditLog
 from lms.evidence.repository import create_attempt
 from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
 from lms.llm.models import LLMFeedbackEvent, LLMSession
-from lms.llm.trace_retention import sweep_expired_traces
+from lms.llm.trace_retention import SWEEP_ACTOR_ID, SWEEP_SOURCE, sweep_expired_traces
 
 
 def _config() -> LLMConfig:
@@ -184,3 +184,15 @@ def test_sweep_expired_traces_clears_out_of_window_sessions(db_session: Session)
         expired_ephemeral.id,
         expired_formative.id,
     }
+    expired_at = now.isoformat()
+    for audit in audits:
+        assert audit.actor_id == SWEEP_ACTOR_ID
+        assert audit.source_subsystem == SWEEP_SOURCE
+        assert audit.entity_type == "LLMSession"
+        assert audit.before_summary is not None
+        assert audit.after_summary is not None
+        assert audit.before_summary["response_summary_retained"] is True
+        assert audit.after_summary["response_summary_retained"] is False
+        assert audit.after_summary["transcript_deleted_at"] == expired_at
+        assert audit.before_summary["trace_control_state"] == "default"
+        assert audit.after_summary["trace_class"] == audit.before_summary["trace_class"]
