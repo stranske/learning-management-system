@@ -460,3 +460,25 @@ def test_replay_eval_uses_environment_llm_config(
     assert response.session.external_export_allowed is False
     assert response.session.id is None  # transient ORM record, never persisted
     assert "replayed: 1 entries, 1 passed" in capsys.readouterr().out
+
+
+def test_sweep_traces_prints_per_class_counts_on_empty_database(
+    db_session: object,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+
+    @contextmanager
+    def test_scope():
+        yield db_session
+
+    monkeypatch.setattr(lms_main, "session_scope", test_scope)
+    monkeypatch.setattr("sys.argv", ["lms", "llm", "sweep-traces"])
+
+    lms_main.main()
+
+    output = capsys.readouterr().out
+    assert "ephemeral: swept=0 kept=0" in output
+    assert "formative: swept=0 kept=0" in output
+    assert "evidence-grade: swept=0 kept=0" in output
