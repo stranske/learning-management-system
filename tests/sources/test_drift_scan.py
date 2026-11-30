@@ -8,13 +8,48 @@ import pytest
 from sqlalchemy.orm import Session
 
 from lms.audit.models import AuditLog
+from lms.demo_seed import seed_minimum_demo
+from lms.graphs.models import KnowledgeNode
+from lms.importers.csv_graph import (
+    CsvGraphRow,
+    _load_rows,
+    _row_content,
+    build_csv_note_resolver,
+    import_csv_graph,
+)
 from lms.sources.models import SourceReference
 from lms.sources.repository import (
+    UnresolvedNote,
     compute_source_hash,
     compute_source_hash_for_reference,
     create_source_reference,
     scan_source_references,
 )
+
+CSV_HEADER = (
+    "title,knowledge_type,prerequisites,ownership_scope,status,source_locator,"
+    "source_range,description"
+)
+CSV_ROWS = [
+    "Probability Basics,conceptual,,personal,draft,outline.csv,row 2,Core terms",
+    "Bayes Rule,procedural,Probability Basics,personal,draft,outline.csv,row 3,Apply Bayes",
+]
+
+
+def _import_graph_csv(db_session: Session, tmp_path: Path) -> Path:
+    """Import a CSV whose ``source_locator`` (outline.csv) differs from its real path."""
+    csv_path = tmp_path / "graph.csv"
+    csv_path.write_text("\n".join([CSV_HEADER, *CSV_ROWS]), encoding="utf-8")
+    import_csv_graph(db_session, csv_path, actor_id="user:alice")
+    db_session.commit()
+    return csv_path
+
+
+def _reference_for(db_session: Session, title: str) -> SourceReference:
+    node = db_session.query(KnowledgeNode).filter_by(title=title).one()
+    reference = db_session.get(SourceReference, node.source_reference_id)
+    assert reference is not None
+    return reference
 
 
 def test_changed_markdown_passage_marks_reference_stale(
@@ -194,6 +229,120 @@ def test_internal_note_without_resolver_is_skipped_not_scanned(db_session: Sessi
 
     assert summary.scanned == 0
     assert summary.skipped == 1
+
+
+def test_csv_resolver_output_equals_row_content_for_unchanged_row(
+    db_session: Session, tmp_path: Path
+) -> None:
+    """The resolver shares the importer's ``_row_content`` hash contract."""
+    csv_path = _import_graph_csv(db_session, tmp_path)
+    with csv_path.open(newline="", encoding="utf-8") as csv_file:
+        rows: list[CsvGraphRow] = _load_rows(csv_file)
+    reference = _reference_for(db_session, "Bayes Rule")
+    assert reference.stable_locator == "outline.csv"
+
+    resolved = build_csv_note_resolver(db_session)(reference)
+
+    assert resolved == _row_content(rows[1])
+
+
+def test_csv_resolver_unchanged_rows_stay_current(db_session: Session, tmp_path: Path) -> None:
+    _import_graph_csv(db_session, tmp_path)
+
+    summary = scan_source_references(
+        db_session,
+        actor_id="system:test",
+        note_resolver=build_csv_note_resolver(db_session),
+    )
+
+    assert summary.scanned == 2
+    assert summary.current == 2
+    assert summary.stale == 0
+    assert summary.skipped == 0
+    assert summary.unresolved == 0
+
+
+def test_csv_resolver_edited_row_marks_reference_stale(db_session: Session, tmp_path: Path) -> None:
+    csv_path = _import_graph_csv(db_session, tmp_path)
+    csv_path.write_text(
+        "\n".join([CSV_HEADER, CSV_ROWS[0], CSV_ROWS[1].replace("Apply Bayes", "Use Bayes")]),
+        encoding="utf-8",
+    )
+
+    summary = scan_source_references(
+        db_session,
+        actor_id="system:test",
+        note_resolver=build_csv_note_resolver(db_session),
+    )
+    db_session.commit()
+
+    assert summary.stale == 1
+    assert summary.current == 1
+    assert summary.skipped == 0
+    edited = _reference_for(db_session, "Bayes Rule")
+    assert edited.drift_status == "stale"
+    assert edited.stable_locator == "outline.csv"
+    assert _reference_for(db_session, "Probability Basics").drift_status == "current"
+
+
+def test_csv_resolver_duplicate_row_is_unresolved_not_current(
+    db_session: Session, tmp_path: Path
+) -> None:
+    csv_path = _import_graph_csv(db_session, tmp_path)
+    csv_path.write_text("\n".join([CSV_HEADER, *CSV_ROWS, CSV_ROWS[1]]), encoding="utf-8")
+    reference = _reference_for(db_session, "Bayes Rule")
+
+    assert isinstance(build_csv_note_resolver(db_session)(reference), UnresolvedNote)
+    summary = scan_source_references(
+        db_session,
+        actor_id="system:test",
+        note_resolver=build_csv_note_resolver(db_session),
+    )
+
+    assert summary.unresolved == 1
+    assert summary.current == 1
+    assert summary.skipped == 0
+
+
+def test_csv_resolver_missing_file_and_row_are_unresolved(
+    db_session: Session, tmp_path: Path
+) -> None:
+    csv_path = _import_graph_csv(db_session, tmp_path)
+    csv_path.write_text("\n".join([CSV_HEADER, CSV_ROWS[0]]), encoding="utf-8")
+
+    summary = scan_source_references(
+        db_session,
+        actor_id="system:test",
+        note_resolver=build_csv_note_resolver(db_session),
+    )
+    assert summary.unresolved == 1
+    assert summary.current == 1
+
+    csv_path.unlink()
+    summary = scan_source_references(
+        db_session,
+        actor_id="system:test",
+        note_resolver=build_csv_note_resolver(db_session),
+    )
+    assert summary.unresolved == 2
+    assert summary.current == 0
+
+
+def test_demo_seed_references_are_unresolved_never_current(db_session: Session) -> None:
+    seed_minimum_demo(db_session)
+    db_session.commit()
+    demo_references = db_session.query(SourceReference).filter_by(source_type="internal-note").all()
+    assert demo_references
+
+    summary = scan_source_references(
+        db_session,
+        actor_id="system:test",
+        note_resolver=build_csv_note_resolver(db_session),
+    )
+
+    assert summary.unresolved == len(demo_references)
+    assert summary.current == 0
+    assert summary.scanned == 0
 
 
 def test_url_reference_marks_stale_with_injected_fetcher(db_session: Session) -> None:
