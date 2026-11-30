@@ -599,6 +599,66 @@ def test_deployed_review_queue_allows_owner_and_rejects_foreign_learner(
     assert foreign.status_code in {403, 404}
 
 
+def test_review_queue_route_returns_disjoint_items_per_ownership_scope(
+    deployed_scheduling_api_client: tuple[TestClient, sessionmaker[Session], User],
+) -> None:
+    """Each ownership_scope returns only its own nodes and its own backlog_total."""
+    client, session_factory, current_user = deployed_scheduling_api_client
+    expected: dict[str, set[str]] = {"personal": set(), "institutional": set()}
+    with session_factory() as session:
+        session.add(current_user)
+        session.add(Learner(id="learner-scoped", user_id=current_user.id, display_name="Scoped"))
+        for scope, count in (("personal", 2), ("institutional", 1)):
+            for index in range(count):
+                node = create_knowledge_node(
+                    session,
+                    title=f"{scope} node {index}",
+                    knowledge_type="conceptual",
+                    scope=scope,
+                    actor_id=current_user.id,
+                    status="published",
+                )
+                item = create_review_queue_item(
+                    session,
+                    learner_id="learner-scoped",
+                    knowledge_node_id=node.id,
+                    reason_code="due-review",
+                    reason_explanation=f"{scope} review",
+                    due_at=node.created_at,
+                    decision_log={"rule": "test-scope"},
+                )
+                expected[scope].add(item.id)
+        session.commit()
+
+    responses = {
+        scope: client.get(
+            "/learners/learner-scoped/review-queue",
+            params={"ownership_scope": scope, "daily_cap": 1},
+        )
+        for scope in ("personal", "institutional")
+    }
+    default = client.get("/learners/learner-scoped/review-queue")
+
+    for scope, response in responses.items():
+        assert response.status_code == 200, response.text
+        payload = response.json()
+        assert payload["ownership_scope"] == scope
+        assert payload["backlog_total"] == len(expected[scope])
+        assert payload["returned_count"] == 1
+        assert {item["id"] for item in payload["items"]} <= expected[scope]
+        assert {item["ownership_scope"] for item in payload["items"]} == {scope}
+    institutional_ids = {item["id"] for item in responses["institutional"].json()["items"]}
+    assert institutional_ids.isdisjoint(expected["personal"])
+    assert default.json()["ownership_scope"] == "personal"
+    assert default.json()["backlog_total"] == 2
+    assert (
+        client.get(
+            "/learners/learner-scoped/review-queue", params={"ownership_scope": "firm"}
+        ).status_code
+        == 422
+    )
+
+
 def test_deployed_review_schedules_resolve_owner_and_reject_foreign_learner(
     deployed_scheduling_api_client: tuple[TestClient, sessionmaker[Session], User],
 ) -> None:

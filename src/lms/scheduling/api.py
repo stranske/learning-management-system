@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from lms.auth.login import SettingsDep, require_authenticated_user
 from lms.auth.models import User
 from lms.db.session import get_session
+from lms.graphs.models import KnowledgeNode
 from lms.learners.identity import require_learner_ownership, resolve_learner_id
 from lms.scheduling.models import ReviewQueueItem
 from lms.scheduling.repository import (
@@ -24,6 +25,7 @@ from lms.scheduling.repository import (
     list_scheduler_decisions,
 )
 from lms.scheduling.schemas import (
+    OwnershipScope,
     QueueStatus,
     ReasonCode,
     RemediationTriggerCreate,
@@ -40,6 +42,16 @@ from lms.scheduling.service import DEFAULT_DAILY_CAP, SchedulerSettings, get_rev
 router = APIRouter(tags=["scheduling"])
 SessionDep = Annotated[Session, Depends(get_session)]
 CurrentUserDep = Annotated[User, Depends(require_authenticated_user)]
+
+
+def _queue_item_read(item: ReviewQueueItem, ownership_scope: str | None) -> ReviewQueueItemRead:
+    """Serialize a queue item tagged with the scope its node was filtered by."""
+    data = {
+        field: getattr(item, field)
+        for field in ReviewQueueItemRead.model_fields
+        if field != "ownership_scope"
+    }
+    return ReviewQueueItemRead.model_validate({**data, "ownership_scope": ownership_scope})
 
 
 @router.get(
@@ -64,6 +76,10 @@ def list_review_queue_route(
             description="Maximum pending items to return for today's review load.",
         ),
     ] = DEFAULT_DAILY_CAP,
+    ownership_scope: Annotated[
+        OwnershipScope,
+        Query(description="Ownership scope whose queue items and backlog are returned."),
+    ] = "personal",
 ) -> ReviewQueueResponse:
     """Return review queue items with reason codes, explanations, and backlog context."""
     require_learner_ownership(session, user=current_user, settings=settings, learner_id=learner_id)
@@ -71,11 +87,13 @@ def list_review_queue_route(
         overview = get_review_queue_overview(
             session,
             learner_id=learner_id,
+            scope=ownership_scope,
             settings=SchedulerSettings(daily_cap=min(daily_cap, limit)),
         )
-        items = [ReviewQueueItemRead.model_validate(item) for item in overview.items]
+        items = [_queue_item_read(item, ownership_scope) for item in overview.items]
         return ReviewQueueResponse(
             learner_id=learner_id,
+            ownership_scope=ownership_scope,
             daily_cap=overview.daily_cap,
             backlog_total=overview.backlog_total,
             returned_count=len(items),
@@ -86,17 +104,20 @@ def list_review_queue_route(
     items_raw = list_review_queue_for_learner(
         session,
         learner_id=learner_id,
+        scope=ownership_scope,
         status=status,
         limit=limit,
     )
-    items = [ReviewQueueItemRead.model_validate(item) for item in items_raw]
+    items = [_queue_item_read(item, ownership_scope) for item in items_raw]
     backlog_total = count_review_queue_for_learner(
         session,
         learner_id=learner_id,
+        scope=ownership_scope,
         status=status,
     )
     return ReviewQueueResponse(
         learner_id=learner_id,
+        ownership_scope=ownership_scope,
         daily_cap=min(daily_cap, limit),
         backlog_total=backlog_total,
         returned_count=len(items),
@@ -151,7 +172,8 @@ def complete_review_queue_item_route(
         )
     session.commit()
     session.refresh(item)
-    return ReviewQueueItemRead.model_validate(item)
+    node = session.get(KnowledgeNode, item.knowledge_node_id)
+    return _queue_item_read(item, node.ownership_scope if node is not None else None)
 
 
 @router.post(

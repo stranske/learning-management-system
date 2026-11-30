@@ -24,6 +24,7 @@ from lms.scheduling.models import (
     ReviewSchedule,
     SchedulerDecision,
 )
+from lms.scheduling.schemas import OwnershipScope
 
 
 def create_review_queue_item(
@@ -68,15 +69,30 @@ def create_review_queue_item(
     return item
 
 
+def _require_ownership_scope(scope: str) -> None:
+    """Reject scopes outside ``OwnershipScope`` instead of silently matching nothing."""
+    if scope not in OWNERSHIP_SCOPES:
+        raise ValueError(f"unknown ownership scope {scope!r}; expected one of {OWNERSHIP_SCOPES}")
+
+
 def list_review_queue_for_learner(
     session: Session,
     *,
     learner_id: str,
+    scope: OwnershipScope,
     status: str | None = "pending",
     limit: int = 100,
 ) -> Sequence[ReviewQueueItem]:
-    """Return queue items for a learner ordered by due date then priority."""
-    statement = select(ReviewQueueItem).where(ReviewQueueItem.learner_id == learner_id)
+    """Return one scope's queue items for a learner ordered by due date then priority."""
+    _require_ownership_scope(scope)
+    statement = (
+        select(ReviewQueueItem)
+        .join(KnowledgeNode, KnowledgeNode.id == ReviewQueueItem.knowledge_node_id)
+        .where(
+            ReviewQueueItem.learner_id == learner_id,
+            KnowledgeNode.ownership_scope == scope,
+        )
+    )
     if status is not None:
         statement = statement.where(ReviewQueueItem.status == status)
     statement = statement.order_by(
@@ -91,13 +107,19 @@ def count_review_queue_for_learner(
     session: Session,
     *,
     learner_id: str,
+    scope: OwnershipScope,
     status: str | None = "pending",
 ) -> int:
-    """Count queue items for a learner, optionally filtered by status."""
+    """Count one scope's queue items for a learner, optionally filtered by status."""
+    _require_ownership_scope(scope)
     statement = (
         select(func.count())
         .select_from(ReviewQueueItem)
-        .where(ReviewQueueItem.learner_id == learner_id)
+        .join(KnowledgeNode, KnowledgeNode.id == ReviewQueueItem.knowledge_node_id)
+        .where(
+            ReviewQueueItem.learner_id == learner_id,
+            KnowledgeNode.ownership_scope == scope,
+        )
     )
     if status is not None:
         statement = statement.where(ReviewQueueItem.status == status)

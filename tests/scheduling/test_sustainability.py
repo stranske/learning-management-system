@@ -8,11 +8,15 @@ exercise the capped learner-visible queue after stale marking.
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lms.auth.models import utc_now
+from lms.scheduling.models import ReviewQueueItem
 from lms.scheduling.service import (
+    ReviewQueueOverview,
     SchedulerSettings,
     apply_resume_ramp,
     freeze_due_items_for_pause,
@@ -20,6 +24,16 @@ from lms.scheduling.service import (
     mark_stale_queue_items,
     seed_new_learning_item,
 )
+from tests.knowledge_nodes import add_knowledge_nodes
+
+
+def _personal_overview(session: Session, *, learner_id: str, **kwargs: Any) -> ReviewQueueOverview:
+    """Persist the learner's queued nodes as personal, then read the personal overview."""
+    node_ids = session.scalars(
+        select(ReviewQueueItem.knowledge_node_id).where(ReviewQueueItem.learner_id == learner_id)
+    )
+    add_knowledge_nodes(session, *set(node_ids))
+    return get_review_queue_overview(session, learner_id=learner_id, scope="personal", **kwargs)
 
 
 def test_daily_cap_limits_returned_queue_items(db_session: Session) -> None:
@@ -36,7 +50,7 @@ def test_daily_cap_limits_returned_queue_items(db_session: Session) -> None:
     ]
     db_session.commit()
 
-    overview = get_review_queue_overview(
+    overview = _personal_overview(
         db_session,
         learner_id="learner-cap",
         settings=SchedulerSettings(daily_cap=2),
@@ -145,9 +159,7 @@ def test_stale_items_sort_behind_fresh_items(db_session: Session) -> None:
         item.reason_code = "due-review"
 
     assert mark_stale_queue_items(db_session, learner_id="learner-stale-order", now=fixed_now) == 2
-    overview = get_review_queue_overview(
-        db_session, learner_id="learner-stale-order", now=fixed_now
-    )
+    overview = _personal_overview(db_session, learner_id="learner-stale-order", now=fixed_now)
 
     assert [item.id for item in overview.items[:2]] == [fresh[1].id, fresh[0].id]
     assert [item.id for item in overview.items[2:]] == [stale[1].id, stale[0].id]
@@ -182,9 +194,7 @@ def test_fresh_items_keep_existing_queue_tiebreak_order(db_session: Session) -> 
         now=fixed_now,
     )
 
-    overview = get_review_queue_overview(
-        db_session, learner_id="learner-fresh-tiebreaks", now=fixed_now
-    )
+    overview = _personal_overview(db_session, learner_id="learner-fresh-tiebreaks", now=fixed_now)
 
     expected = [
         *sorted(same_due_and_priority, key=lambda item: item.id),
@@ -219,7 +229,7 @@ def test_fresh_items_survive_a_stale_backlog(db_session: Session) -> None:
     assert (
         mark_stale_queue_items(db_session, learner_id="learner-stale-backlog", now=fixed_now) == 30
     )
-    overview = get_review_queue_overview(
+    overview = _personal_overview(
         db_session,
         learner_id="learner-stale-backlog",
         settings=SchedulerSettings(daily_cap=25),

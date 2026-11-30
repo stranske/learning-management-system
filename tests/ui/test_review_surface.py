@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
+from tests.knowledge_nodes import add_knowledge_nodes
 
 from lms.auth.models import utc_now
 from lms.scheduling.models import ReviewQueueItem
@@ -36,6 +40,7 @@ def test_review_queue_displays_reason_codes(
                 ),
             ]
         )
+        add_knowledge_nodes(session, "node-1", "node-2")
         session.commit()
 
     response = client.get("/review?learner_id=learner-1&daily_cap=10")
@@ -63,3 +68,91 @@ def test_canonical_review_route_displays_review_shell(
     assert "Due review queue" in html
     assert "Review controls" in html
     assert 'href="/app/learner" aria-current="page"' in html
+
+
+def _seed_mixed_scope_items(session_factory: sessionmaker[Session]) -> dict[str, str]:
+    """One learner with a pending item in each scope; institutional is due first."""
+    now = utc_now()
+    with session_factory() as session:
+        add_knowledge_nodes(session, "inst-node", scope="institutional")
+        add_knowledge_nodes(session, "pers-node", scope="personal")
+        items = {
+            "institutional": ReviewQueueItem(
+                learner_id="learner-1",
+                knowledge_node_id="inst-node",
+                reason_code="due-review",
+                reason_explanation="Institutional review item.",
+                due_at=now - timedelta(hours=2),
+                priority=0.5,
+                decision_log={"rule": "test"},
+            ),
+            "personal": ReviewQueueItem(
+                learner_id="learner-1",
+                knowledge_node_id="pers-node",
+                reason_code="due-review",
+                reason_explanation="Personal review item.",
+                due_at=now - timedelta(hours=1),
+                priority=0.5,
+                decision_log={"rule": "test"},
+            ),
+        }
+        session.add_all(items.values())
+        session.commit()
+        return {scope: item.id for scope, item in items.items()}
+
+
+@pytest.mark.parametrize("path", ["/review", "/app/learner/review", "/app/learner/reviews"])
+@pytest.mark.parametrize(
+    ("scope", "other"), [("personal", "institutional"), ("institutional", "personal")]
+)
+def test_review_routes_forward_selected_scope(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    path: str,
+    scope: str,
+    other: str,
+) -> None:
+    client, session_factory = api_client
+    _seed_mixed_scope_items(session_factory)
+
+    response = client.get(f"{path}?learner_id=learner-1&daily_cap=1&ownership_scope={scope}")
+
+    assert response.status_code == 200
+    html = response.text
+    assert f"{scope.capitalize()} review item." in html
+    assert f"{other.capitalize()} review item." not in html
+    assert "Backlog: <strong>1</strong>" in html
+
+
+@pytest.mark.parametrize("path", ["/review", "/app/learner/review", "/app/learner/reviews"])
+def test_review_routes_reject_invalid_scope(
+    api_client: tuple[TestClient, sessionmaker[Session]], path: str
+) -> None:
+    client, _session_factory = api_client
+
+    response = client.get(f"{path}?learner_id=learner-1&ownership_scope=firm")
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("scope", "expected_suffix"),
+    [("institutional", "&ownership_scope=institutional"), ("personal", "")],
+)
+def test_completing_review_returns_to_items_scope(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    scope: str,
+    expected_suffix: str,
+) -> None:
+    client, session_factory = api_client
+    item_ids = _seed_mixed_scope_items(session_factory)
+
+    response = client.post(
+        f"/app/learner/reviews/{item_ids[scope]}/complete",
+        data={"learner_id": "learner-1"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == (
+        f"/app/learner/reviews?learner_id=learner-1{expected_suffix}"
+    )

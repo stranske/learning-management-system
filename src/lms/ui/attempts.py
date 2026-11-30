@@ -31,8 +31,10 @@ from lms.evidence.service import (
 )
 from lms.feedback.models import RubricScore
 from lms.feedback.repository import list_feedback_actions, list_feedback_records
+from lms.graphs.models import KnowledgeNode
 from lms.learners.identity import CurrentUserDep, LearnerIdDep, resolve_learner_id
 from lms.prompts.models import Prompt
+from lms.scheduling.schemas import OwnershipScope
 from lms.scheduling.service import (
     DEFAULT_DAILY_CAP,
     SchedulerSettings,
@@ -382,7 +384,7 @@ def _attempt_feedback_surface(
         </section>
         <section aria-labelledby="next-review-heading">
           <h2 id="next-review-heading">Next review</h2>
-          {_next_review_block(session, learner_id=learner_id)}
+          {_next_review_block(session, learner_id=learner_id, ownership_scope=_prompt_scope(session, prompt))}
         </section>
         <section aria-labelledby="sources-heading" class="source-panel">
           <h2 id="sources-heading">Source citations after attempt</h2>
@@ -476,10 +478,22 @@ def _feedback_actions_block(session: Session, attempt: Attempt) -> str:
     return f"<ul class='feedback-actions'>{''.join(items)}</ul>"
 
 
-def _next_review_block(session: Session, *, learner_id: str) -> str:
+def _prompt_scope(session: Session, prompt: Prompt | None) -> OwnershipScope:
+    """Return the ownership scope of the node this attempt page is about."""
+    if prompt is not None:
+        node = session.get(KnowledgeNode, prompt.target_node_id)
+        if node is not None and node.ownership_scope == "institutional":
+            return "institutional"
+    return "personal"
+
+
+def _next_review_block(
+    session: Session, *, learner_id: str, ownership_scope: OwnershipScope
+) -> str:
     overview = get_review_queue_overview(
         session,
         learner_id=learner_id,
+        scope=ownership_scope,
         settings=SchedulerSettings(daily_cap=DEFAULT_DAILY_CAP),
     )
     if not overview.items:
