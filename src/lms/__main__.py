@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy.exc import SQLAlchemyError
@@ -37,12 +38,34 @@ from lms.sources.repository import scan_source_references
 
 URL_FETCH_TIMEOUT_SECONDS = 30
 
+_ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: object,
+        code: int,
+        msg: str,
+        headers: object,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if urlparse(newurl).scheme.lower() not in _ALLOWED_URL_SCHEMES:
+            raise ValueError(f"unsupported url scheme for drift scan redirect: {newurl!r}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
 
 def _fetch_url(url: str) -> bytes:
     """Fetch a url reference body for drift scanning (only with --allow-network)."""
-    if not url.startswith(("http://", "https://")):
+    if urlparse(url).scheme.lower() not in _ALLOWED_URL_SCHEMES:
         raise ValueError(f"unsupported url scheme for drift scan: {url!r}")
-    with urllib.request.urlopen(url, timeout=URL_FETCH_TIMEOUT_SECONDS) as response:  # noqa: S310
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        _HttpOnlyRedirectHandler(),
+    )
+    with opener.open(url, timeout=URL_FETCH_TIMEOUT_SECONDS) as response:  # noqa: S310
         body: bytes = response.read()
         return body
 

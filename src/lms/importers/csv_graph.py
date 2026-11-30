@@ -301,15 +301,20 @@ def build_csv_note_resolver(
     matches import time. Missing files, missing rows, duplicate matches and
     references with no imported node return ``UnresolvedNote``.
     """
-    rows_by_path: dict[Path, list[dict[str, str]] | UnresolvedNote] = {}
+    rows_by_path: dict[
+        Path, dict[tuple[str, str], list[dict[str, str]]] | UnresolvedNote
+    ] = {}
 
-    def _rows(path: Path) -> list[dict[str, str]] | UnresolvedNote:
+    def _rows(path: Path) -> dict[tuple[str, str], list[dict[str, str]]] | UnresolvedNote:
         if path not in rows_by_path:
             try:
                 with path.open(newline="", encoding="utf-8") as csv_file:
-                    rows_by_path[path] = [
-                        _normalize_row(raw_row) for raw_row in csv.DictReader(csv_file)
-                    ]
+                    index: dict[tuple[str, str], list[dict[str, str]]] = {}
+                    for raw_row in csv.DictReader(csv_file):
+                        raw = _normalize_row(raw_row)
+                        key = _node_key(raw.get("ownership_scope", ""), raw.get("title", ""))
+                        index.setdefault(key, []).append(raw)
+                    rows_by_path[path] = index
             except FileNotFoundError:
                 rows_by_path[path] = UnresolvedNote(f"import file not found: {path}")
             except (OSError, UnicodeDecodeError, csv.Error) as exc:
@@ -339,11 +344,7 @@ def build_csv_note_resolver(
         rows = _rows(path)
         if isinstance(rows, UnresolvedNote):
             return rows
-        matches = [
-            raw
-            for raw in rows
-            if _node_key(raw.get("ownership_scope", ""), raw.get("title", "")) == key
-        ]
+        matches = rows.get(key, [])
         if not matches:
             return UnresolvedNote(f"row {key!r} not found in {path}")
         if len(matches) > 1:

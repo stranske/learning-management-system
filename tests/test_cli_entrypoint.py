@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import urllib.request
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-
 import pytest
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
@@ -471,6 +472,92 @@ def test_scan_drift_cli_reports_demo_seed_references_unresolved(
     assert "unresolved=10" in out
     assert "current=0" in out
     assert "skipped=0" in out
+
+
+def test_fetch_url_rejects_unsupported_scheme() -> None:
+    with pytest.raises(ValueError, match="unsupported url scheme"):
+        lms_main._fetch_url("ftp://example.org/source")
+
+
+def test_fetch_url_accepts_mixed_case_scheme(monkeypatch: pytest.MonkeyPatch) -> None:
+    opened: list[tuple[str, int | None]] = []
+
+    class _FakeResponse:
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"<html>mixed</html>"
+
+    def fake_open(url: str, timeout: int | None = None) -> _FakeResponse:
+        opened.append((url, timeout))
+        return _FakeResponse()
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *handlers: SimpleNamespace(open=fake_open),
+    )
+
+    body = lms_main._fetch_url("HTTPS://example.org/Source")
+    assert body == b"<html>mixed</html>"
+    assert opened == [("HTTPS://example.org/Source", lms_main.URL_FETCH_TIMEOUT_SECONDS)]
+
+
+def test_fetch_url_returns_transport_body(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _FakeResponse:
+        def __enter__(self) -> _FakeResponse:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b"payload"
+
+    def fake_open(url: str, timeout: int | None = None) -> _FakeResponse:
+        assert timeout == lms_main.URL_FETCH_TIMEOUT_SECONDS
+        return _FakeResponse()
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *handlers: SimpleNamespace(open=fake_open),
+    )
+
+    assert lms_main._fetch_url("https://example.org/source") == b"payload"
+
+
+def test_fetch_url_redirect_handler_rejects_non_http_target() -> None:
+    handler = lms_main._HttpOnlyRedirectHandler()
+    request = urllib.request.Request("https://example.org/start")
+    with pytest.raises(ValueError, match="redirect"):
+        handler.redirect_request(
+            request,
+            BytesIO(b""),
+            302,
+            "Found",
+            {},
+            "ftp://example.org/elsewhere",
+        )
+
+
+def test_fetch_url_redirect_handler_allows_http_to_https() -> None:
+    handler = lms_main._HttpOnlyRedirectHandler()
+    request = urllib.request.Request("http://example.org/start")
+    redirected = handler.redirect_request(
+        request,
+        BytesIO(b""),
+        302,
+        "Found",
+        {},
+        "https://example.org/destination",
+    )
+    assert redirected is not None
+    assert redirected.full_url == "https://example.org/destination"
 
 
 def test_scan_drift_cli_url_network_is_opt_in(
