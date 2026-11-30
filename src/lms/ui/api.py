@@ -423,8 +423,15 @@ async def complete_review_from_ui_route(
         session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     session.commit()
+    # Return to the scope the item belongs to so remaining items in that queue stay visible.
+    node = session.get(KnowledgeNode, item.knowledge_node_id)
+    scope_query = (
+        "&ownership_scope=institutional"
+        if node is not None and node.ownership_scope == "institutional"
+        else ""
+    )
     return RedirectResponse(
-        url=f"/app/learner/reviews?learner_id={quote_plus(learner_id)}",
+        url=f"/app/learner/reviews?learner_id={quote_plus(learner_id)}{scope_query}",
         status_code=status.HTTP_303_SEE_OTHER,
     )
 

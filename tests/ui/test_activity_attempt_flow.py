@@ -543,3 +543,64 @@ def test_partial_self_grade_sends_hard_to_scheduler(api_client):
         )
         assert item.decision_log["fsrs_rating"]["value"] == 2
         assert item.decision_log["signal"] == "low-confidence-success"
+
+
+@pytest.mark.parametrize("scope", ["personal", "institutional"])
+def test_prompt_scope_follows_target_node(
+    db_session: Session, published_prompt: Prompt, scope: str
+) -> None:
+    from lms.ui.attempts import _prompt_scope
+
+    published_prompt.target_node.ownership_scope = scope
+    db_session.flush()
+
+    assert _prompt_scope(db_session, published_prompt) == scope
+
+
+def test_prompt_scope_defaults_to_personal_without_prompt_or_node(
+    db_session: Session,
+) -> None:
+    from lms.ui.attempts import _prompt_scope
+
+    orphan = Prompt(id="prompt-orphan", target_node_id="missing-node")
+
+    assert _prompt_scope(db_session, None) == "personal"
+    assert _prompt_scope(db_session, orphan) == "personal"
+
+
+def test_feedback_next_review_uses_prompt_scope(
+    db_session: Session, published_prompt: Prompt, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from lms.ui import attempts as attempts_ui
+
+    published_prompt.target_node.ownership_scope = "institutional"
+    attempt = create_attempt(
+        db_session,
+        learner_id="learner-1",
+        prompt_id=published_prompt.id,
+        response_text="answer",
+        feedback={"goal": "g", "observed_evidence": "o", "next_action": "n"},
+    )
+    db_session.flush()
+    seen: list[str] = []
+
+    def fake_overview(
+        session: Session, *, learner_id: str, scope: str, settings: object
+    ) -> SimpleNamespace:
+        seen.append(scope)
+        return SimpleNamespace(items=[], backlog_note="nothing due")
+
+    monkeypatch.setattr(attempts_ui, "get_review_queue_overview", fake_overview)
+
+    html = attempts_ui._attempt_feedback_surface(
+        session=db_session,
+        learner_id="learner-1",
+        prompt_id=published_prompt.id,
+        attempt_id=attempt.id,
+        just_submitted=False,
+    )
+
+    assert seen == ["institutional"]
+    assert "nothing due" in html

@@ -959,3 +959,33 @@ def test_review_queue_reads_require_scope(db_session: Session) -> None:
         get_review_queue_overview(
             db_session, learner_id="learner-scope", scope="firm"  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.parametrize("scope", ["personal", "institutional"])
+def test_review_queue_reads_exclude_items_without_a_node(db_session: Session, scope: str) -> None:
+    """An item whose KnowledgeNode is missing belongs to no scope, so no scoped read sees it."""
+    pending = _seed_mixed_scope_queue(db_session)
+    orphan = create_review_queue_item(
+        db_session,
+        learner_id="learner-scope",
+        knowledge_node_id="missing-node",
+        reason_code="due-review",
+        reason_explanation="orphan review",
+        due_at=datetime(2026, 5, 1, 12, 0, 0, tzinfo=utc_now().tzinfo),
+        decision_log={"rule": "test-scope"},
+    )
+    db_session.commit()
+
+    items = list_review_queue_for_learner(db_session, learner_id="learner-scope", scope=scope)
+    overview = get_review_queue_overview(
+        db_session,
+        learner_id="learner-scope",
+        scope=scope,
+        settings=SchedulerSettings(daily_cap=1),
+    )
+
+    assert [item.id for item in items] == pending[scope]
+    assert orphan.id not in {item.id for item in items}
+    assert count_review_queue_for_learner(db_session, learner_id="learner-scope", scope=scope) == 1
+    assert overview.backlog_total == 1
+    assert [item.id for item in overview.items] == pending[scope]
