@@ -460,3 +460,93 @@ def test_replay_eval_uses_environment_llm_config(
     assert response.session.external_export_allowed is False
     assert response.session.id is None  # transient ORM record, never persisted
     assert "replayed: 1 entries, 1 passed" in capsys.readouterr().out
+
+
+def test_sweep_traces_prints_per_class_counts_on_empty_database(
+    db_session: object,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+
+    @contextmanager
+    def test_scope():
+        yield db_session
+
+    monkeypatch.setattr(lms_main, "session_scope", test_scope)
+    monkeypatch.setattr("sys.argv", ["lms", "llm", "sweep-traces"])
+
+    lms_main.main()
+
+    output = capsys.readouterr().out
+    assert "ephemeral: swept=0 kept=0" in output
+    assert "formative: swept=0 kept=0" in output
+    assert "evidence-grade: swept=0 kept=0" in output
+
+
+def test_sweep_traces_prints_per_class_counts_after_expiry(
+    db_session: object,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+    from datetime import UTC, datetime, timedelta
+
+    from lms.llm.config import LLMConfig
+    from lms.llm.models import LLMSession
+
+    sweep_at = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    db_session.add(
+        LLMSession(
+            mode="study-coach",
+            trace_class="ephemeral",
+            provider="fake",
+            model="fake-learning-policy",
+            learner_id="learner-cli",
+            coaching_intensity="full",
+            input_tokens=1,
+            output_tokens=1,
+            cost_micro_usd=3,
+            response_summary="expired coaching summary",
+            created_at=sweep_at - timedelta(days=10),
+        )
+    )
+    db_session.add(
+        LLMSession(
+            mode="study-coach",
+            trace_class="formative",
+            provider="fake",
+            model="fake-learning-policy",
+            learner_id="learner-cli",
+            coaching_intensity="full",
+            input_tokens=1,
+            output_tokens=1,
+            cost_micro_usd=5,
+            response_summary="kept past window",
+            trace_control_state="kept",
+            created_at=sweep_at - timedelta(days=120),
+        )
+    )
+    db_session.commit()
+
+    @contextmanager
+    def test_scope():
+        yield db_session
+
+    config = LLMConfig(
+        mode_models=dict(DEFAULT_MODE_MODELS),
+        ephemeral_retention_days=7,
+        formative_retention_days=90,
+    )
+
+    monkeypatch.setattr(lms_main, "session_scope", test_scope)
+    monkeypatch.setattr(lms_main, "load_llm_config_from_env", lambda: config)
+    monkeypatch.setattr(lms_main, "utc_now", lambda: sweep_at)
+    monkeypatch.setattr("sys.argv", ["lms", "llm", "sweep-traces"])
+
+    lms_main.main()
+
+    output = capsys.readouterr().out
+    assert "ephemeral: swept=1 kept=0" in output
+    assert "formative: swept=0 kept=1" in output
+    assert "evidence-grade: swept=0 kept=0" in output

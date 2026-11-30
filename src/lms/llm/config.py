@@ -31,6 +31,8 @@ class LLMConfig:
     mode_models: Mapping[str, str]
     global_daily_cap_micro_usd: int = 200_000  # 0.20 USD/day default kill-switch
     per_mode_daily_cap_micro_usd: Mapping[str, int] = field(default_factory=dict)
+    ephemeral_retention_days: int = 7
+    formative_retention_days: int = 90
     default_provider: str = "fake"
     default_timeout_seconds: float = 30.0
     force_fake_provider: bool = False
@@ -60,6 +62,30 @@ class LLMConfig:
 
 def _env_var_for(mode: str) -> str:
     return f"LLM_MODEL_{mode.upper().replace('-', '_')}"
+
+
+def _positive_int_from_env(
+    env: Mapping[str, str],
+    key: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    if key not in env:
+        return default
+    raw = env[key]
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{key} must be a positive integer number of days") from exc
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"{key} must be a positive integer number of days")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{key} must be between {minimum} and {maximum} days inclusive")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"{key} must be between {minimum} and {maximum} days inclusive")
+    return value
 
 
 def _mode_caps_from_env(env: Mapping[str, str]) -> dict[str, int]:
@@ -111,10 +137,20 @@ def load_llm_config_from_env(
     else:
         cap = 200_000
     provider = env.get("LLM_DEFAULT_PROVIDER", "fake")
+    ephemeral_days = _positive_int_from_env(env, "LLM_EPHEMERAL_RETENTION_DAYS", 7)
+    formative_days = _positive_int_from_env(
+        env,
+        "LLM_FORMATIVE_RETENTION_DAYS",
+        90,
+        minimum=60,
+        maximum=90,
+    )
     return LLMConfig(
         mode_models=mode_models,
         global_daily_cap_micro_usd=cap,
         per_mode_daily_cap_micro_usd=_mode_caps_from_env(env),
+        ephemeral_retention_days=ephemeral_days,
+        formative_retention_days=formative_days,
         default_provider=provider,
     )
 

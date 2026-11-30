@@ -152,6 +152,31 @@ def test_missing_budget_preserves_default_cap() -> None:
     assert load_llm_config_from_env({}).global_daily_cap_micro_usd == 200_000
 
 
+def test_load_llm_config_reads_trace_retention_defaults() -> None:
+    config = load_llm_config_from_env({})
+
+    assert config.ephemeral_retention_days == 7
+    assert config.formative_retention_days == 90
+
+
+def test_load_llm_config_reads_trace_retention_env_overrides() -> None:
+    config = load_llm_config_from_env(
+        {
+            "LLM_EPHEMERAL_RETENTION_DAYS": "14",
+            "LLM_FORMATIVE_RETENTION_DAYS": "75",
+        }
+    )
+
+    assert config.ephemeral_retention_days == 14
+    assert config.formative_retention_days == 75
+
+
+@pytest.mark.parametrize("formative_days", ["59", "91", "invalid"])
+def test_load_llm_config_rejects_formative_retention_outside_window(formative_days: str) -> None:
+    with pytest.raises(ValueError, match="LLM_FORMATIVE_RETENTION_DAYS"):
+        load_llm_config_from_env({"LLM_FORMATIVE_RETENTION_DAYS": formative_days})
+
+
 def test_provider_kwarg_overrides_default_provider() -> None:
     """Callers can route to a non-default provider per call."""
     provider_default = FakeProvider(name="default")

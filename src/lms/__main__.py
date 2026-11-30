@@ -23,9 +23,11 @@ from lms.importers.markdown import import_markdown_notes
 from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
 from lms.llm.budgets import DailyBudgetTracker
 from lms.llm.client import LLMClient
-from lms.llm.config import DEFAULT_MODE_MODELS, load_runtime_llm_config
+from lms.llm.config import DEFAULT_MODE_MODELS, load_llm_config_from_env, load_runtime_llm_config
 from lms.llm.eval_sets import EvalSetError, load_eval_set, replay_eval_set
+from lms.llm.models import TRACE_CLASSES
 from lms.llm.providers import build_default_providers
+from lms.llm.trace_retention import sweep_expired_traces
 from lms.research_registry import ResearchRegistryError, load_registry
 from lms.settings import get_settings
 from lms.sources.repository import scan_source_references
@@ -174,6 +176,10 @@ def main() -> None:
         "--dry-run",
         action="store_true",
         help="validate schema and print a per-scenario summary without provider calls",
+    )
+    llm_subparsers.add_parser(
+        "sweep-traces",
+        help="expire ephemeral/formative LLM trace summaries past their retention window",
     )
 
     import_parser = subparsers.add_parser(
@@ -490,6 +496,17 @@ def main() -> None:
                 )
                 print(f"  [{status}] {outcome.entry.entry_id} {outcome.entry.scenario}{missing}")
             return
+        if args.llm_command == "sweep-traces":
+            config = load_llm_config_from_env()
+            now = utc_now()
+            with session_scope() as session:
+                counts = sweep_expired_traces(session, now=now, config=config)
+            for trace_class in TRACE_CLASSES:
+                class_counts = counts.get(trace_class, None)
+                swept = 0 if class_counts is None else class_counts.swept
+                kept = 0 if class_counts is None else class_counts.kept
+                print(f"{trace_class}: swept={swept} kept={kept}")
+            return
         llm_parser.error("llm requires a subcommand")
     if args.command == "import-notes":
         if args.dry_run:
@@ -566,8 +583,10 @@ def main() -> None:
         except (ExportImportError, SQLAlchemyError) as exc:
             raise SystemExit(f"import failed: {exc}") from exc
         mode = "dry run" if summary.dry_run else "apply"
-        counts = " ".join(f"{key}={value}" for key, value in sorted(summary.counts.items()))
-        print(f"import {mode} complete: {counts}")
+        import_counts = " ".join(
+            f"{key}={value}" for key, value in sorted(summary.counts.items())
+        )
+        print(f"import {mode} complete: {import_counts}")
         return
     if args.command == "demo":
         if args.demo_command == "smoke":
