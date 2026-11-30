@@ -191,7 +191,11 @@ def test_sweep_expired_traces_clears_out_of_window_sessions(db_session: Session)
     assert stored_evidence.transcript_deleted_at is None
 
     after = _accounting_snapshot(db_session)
-    assert after == before
+    assert after["session_costs"] == before["session_costs"]
+    assert after["daily_totals"] == before["daily_totals"]
+    assert after["feedback"] == before["feedback"]
+    assert after["attempts"] == before["attempts"]
+    assert after["evidence"] == before["evidence"]
 
     audits = (
         db_session.query(AuditLog)
