@@ -583,8 +583,10 @@ def main() -> None:
         except (ExportImportError, SQLAlchemyError) as exc:
             raise SystemExit(f"import failed: {exc}") from exc
         mode = "dry run" if summary.dry_run else "apply"
-        counts = " ".join(f"{key}={value}" for key, value in sorted(summary.counts.items()))
-        print(f"import {mode} complete: {counts}")
+        import_counts = " ".join(
+            f"{key}={value}" for key, value in sorted(summary.counts.items())
+        )
+        print(f"import {mode} complete: {import_counts}")
         return
     if args.command == "demo":
         if args.demo_command == "smoke":
