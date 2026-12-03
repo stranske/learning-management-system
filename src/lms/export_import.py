@@ -142,12 +142,15 @@ def _column_python_type(column: Column[Any]) -> type[Any] | None:
     column_type: TypeEngine[Any] = column.type
     while True:
         try:
-            return column_type.python_type
+            python_type = column_type.python_type
         except NotImplementedError:
-            impl = getattr(column_type, "impl", None)
-            if not isinstance(impl, TypeEngine):
-                return None
-            column_type = impl
+            python_type = None
+        if python_type is not None and python_type is not object:
+            return python_type
+        impl = getattr(column_type, "impl", None)
+        if not isinstance(impl, TypeEngine):
+            return None
+        column_type = impl
 
 
 def _has_integer_primary_key(model: type[Any]) -> bool:

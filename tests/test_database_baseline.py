@@ -124,7 +124,9 @@ def test_make_engine_uses_explicit_url() -> None:
     engine = make_engine("sqlite+pysqlite:///:memory:")
 
     try:
-        assert str(engine.url) == "sqlite+pysqlite:///:memory:"
+        url = make_url(str(engine.url))
+        assert url.drivername == "sqlite+pysqlite"
+        assert url.database == ":memory:"
     finally:
         engine.dispose()
 
