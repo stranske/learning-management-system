@@ -130,7 +130,7 @@ PY
 
 RUN --mount=type=cache,target=/root/.cache/uv \
     pins=$(grep -E "^(numpy|pandas|pydantic-core|jiter|httptools|pyyaml|markupsafe|uvloop)==" requirements.lock \
-        | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '\n' ' ') && \
+        | sed -e 's/ ; .*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '\n' ' ') && \
     uv pip install --only-binary=:all: \
         --python-version 3.14 \
         --python-platform x86_64-manylinux_2_17 \
