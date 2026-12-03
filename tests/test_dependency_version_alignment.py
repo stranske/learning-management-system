@@ -92,9 +92,9 @@ def test_sqlalchemy_install_stays_on_validated_major_minor() -> None:
     requirement = next(
         dependency for dependency in dependencies if dependency.startswith("sqlalchemy")
     )
-    assert requirement == "sqlalchemy>=2.0.50,<2.1"
-    lower_bound = (2, 0, 50)
-    upper_bound = (2, 1)
+    assert requirement == "sqlalchemy>=2.1.9,<2.2"
+    lower_bound = (2, 1, 9)
+    upper_bound = (2, 2)
     for lock_name in ("requirements.lock", "requirements-dev.lock"):
         version = _load_lock_versions(Path(lock_name))["sqlalchemy"]
         pinned = tuple(int(part) for part in version.split("."))
@@ -110,9 +110,9 @@ def test_fastapi_install_stays_on_compose_validated_minor() -> None:
     requirement = next(
         dependency for dependency in dependencies if dependency.startswith("fastapi")
     )
-    assert requirement == "fastapi>=0.136.3,<0.141"
+    assert requirement == "fastapi>=0.165,<0.166"
 
     for lock_name in ("requirements.lock", "requirements-dev.lock"):
         version = _load_lock_versions(Path(lock_name))["fastapi"]
         pinned = tuple(int(part) for part in version.split("."))
-        assert (0, 136, 3) <= pinned < (0, 141), f"{lock_name} pins unsupported FastAPI {version}"
+        assert (0, 165, 0) <= pinned < (0, 166), f"{lock_name} pins unsupported FastAPI {version}"

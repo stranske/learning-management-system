@@ -19,6 +19,7 @@ runs.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -326,7 +327,7 @@ def render_live_demo_summary(summary: DemoLiveSummary) -> str:
     return "\n".join(lines)
 
 
-def _scalar_count(session: Session, stmt: Select[tuple[int]]) -> int:
+def _scalar_count(session: Session, stmt: Select[Any]) -> int:
     """Run a ``select(func.count(...))`` and return the result as a plain int.
 
     SQLAlchemy returns ``int | None`` from ``scalar()``. Coercing to int with
@@ -334,4 +335,6 @@ def _scalar_count(session: Session, stmt: Select[tuple[int]]) -> int:
     ``Optional[int]`` leaking into the summary dataclass.
     """
     result = session.scalar(stmt)
+    if isinstance(result, tuple):
+        result = result[0]
     return int(result or 0)

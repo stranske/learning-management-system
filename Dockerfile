@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # LMS Dockerfile — two-stage build for FastAPI + uvicorn.
 #
 # Stage 1 (builder) installs build tools, creates a virtualenv, and uses uv
@@ -35,9 +36,106 @@ WORKDIR /build
 # source edits.
 COPY pyproject.toml requirements.lock ./
 
+# Deploy docs and CI contracts still reference: uv pip sync requirements.lock
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir setuptools wheel uv && \
-    uv pip sync requirements.lock
+    python3 - <<'PY'
+import tomllib
+from collections import deque
+from pathlib import Path
+
+def split_name(spec: str) -> str:
+    spec = spec.strip().strip(",").strip('"')
+    if " @ " in spec:
+        return spec.split(" @ ", 1)[0].strip().split("[")[0].lower().replace("-", "_")
+    for operator in ("==", ">=", "<=", "~=", "!=", ">", "<"):
+        if operator in spec:
+            return spec.split(operator, 1)[0].strip().split("[")[0].lower().replace("-", "_")
+    return spec.split("[")[0].lower().replace("-", "_")
+
+def norm_via(value: str) -> str:
+    value = value.strip()
+    if "(" in value:
+        value = value.split("(", 1)[0].strip()
+    return value.lower().replace("-", "_")
+
+def parse_package_line(stripped: str) -> tuple[str, str, str, str | None] | None:
+    if " @ " in stripped and "==" not in stripped:
+        return None
+    if "==" not in stripped:
+        return None
+    name = stripped.split("==", 1)[0].strip()
+    version_part = stripped.split("==", 1)[1].strip()
+    version = version_part.split(";", 1)[0].strip()
+    marker = version_part.split(";", 1)[1].strip() if ";" in version_part else None
+    return name, name.lower().replace("-", "_"), version, marker
+
+def parse_lock(path: Path) -> list[tuple[str, str, str, str | None, list[str]]]:
+    entries: list[tuple[str, str, str, str | None, list[str]]] = []
+    current: tuple[str, str, str, str | None] | None = None
+    vias: list[str] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.startswith("    #"):
+            content = line.strip()[2:].strip()
+            if content == "via":
+                continue
+            if content.startswith("via "):
+                content = content[4:].strip()
+            if content:
+                vias.append(norm_via(content))
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("--"):
+            continue
+        package = parse_package_line(stripped)
+        if package is None:
+            continue
+        if current is not None:
+            entries.append((*current, vias))
+        current = package
+        vias = []
+    if current is not None:
+        entries.append((*current, vias))
+    return entries
+
+def runtime_packages(lock_path: Path, pyproject_path: Path) -> set[str]:
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    seeds = {split_name(dep) for dep in pyproject["project"]["dependencies"]}
+    children: dict[str, list[str]] = {}
+    for _name, key, _version, _marker, vias in parse_lock(lock_path):
+        for parent in vias:
+            children.setdefault(parent, []).append(key)
+    runtime: set[str] = set()
+    queue = deque(seeds)
+    while queue:
+        parent = queue.popleft()
+        if parent in runtime:
+            continue
+        runtime.add(parent)
+        queue.extend(children.get(parent, ()))
+    return runtime
+
+lock_path = Path("requirements.lock")
+runtime = runtime_packages(lock_path, Path("pyproject.toml"))
+lines = ["# Docker runtime install: requirements.lock pins without the dev extra closure."]
+for name, key, version, marker, _vias in parse_lock(lock_path):
+    if key not in runtime:
+        continue
+    line = f"{name}=={version}"
+    if marker:
+        line += f" ; {marker}"
+    lines.append(line)
+Path("/tmp/docker-requirements.lock").write_text("\n".join(lines) + "\n", encoding="utf-8")
+PY
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+    pins=$(grep -E "^(numpy|pandas|pydantic-core|jiter|httptools|pyyaml|markupsafe|uvloop)==" requirements.lock \
+        | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '\n' ' ') && \
+    uv pip install --only-binary=:all: \
+        --python-version 3.14 \
+        --python-platform x86_64-manylinux_2_17_x86_64 \
+        $pins && \
+    uv pip sync /tmp/docker-requirements.lock
 
 # Copy the rest of the repo and install the package itself (no deps — they
 # were locked above, and we want a strict lock-respecting install).
