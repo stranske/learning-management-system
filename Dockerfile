@@ -120,11 +120,6 @@ NATIVE_SKIP = frozenset(
         "numpy",
         "pandas",
         "pydantic_core",
-        "jiter",
-        "httptools",
-        "pyyaml",
-        "markupsafe",
-        "uvloop",
     }
 )
 
@@ -142,7 +137,7 @@ Path("/tmp/docker-requirements.lock").write_text("\n".join(lines) + "\n", encodi
 PY
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    native_specs=$(grep -E "^(numpy|pandas|pydantic-core|jiter|httptools|pyyaml|markupsafe|uvloop)==" requirements.lock \
+    native_specs=$(grep -E "^(numpy|pandas|pydantic-core)==" requirements.lock \
         | sed -e 's/ ; .*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//') && \
     wheel_dir=/tmp/native-wheels && \
     native_target="$(python -c 'import site; print(site.getsitepackages()[0])')" && \
@@ -151,10 +146,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         python -m pip download --no-deps "$spec" \
             --only-binary=:all: \
             --platform manylinux_2_17_x86_64 \
-            --python-version 3.14 \
+            --python-version 3.13 \
             --implementation cp \
             -d "$wheel_dir" && \
-        python -m pip install --no-deps "$wheel_dir"/*.whl --target "$native_target" && \
+        python -m pip install --no-deps --force-reinstall "$wheel_dir"/*.whl && \
         rm -f "$wheel_dir"/*; \
     done && \
     uv pip sync /tmp/docker-requirements.lock
