@@ -133,7 +133,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
         | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '\n' ' ') && \
     uv pip install --only-binary=:all: \
         --python-version 3.14 \
-        --python-platform x86_64-manylinux_2_17_x86_64 \
+        --python-platform x86_64-manylinux_2_17 \
         $pins && \
     uv pip sync /tmp/docker-requirements.lock
 
