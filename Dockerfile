@@ -131,12 +131,14 @@ PY
 RUN --mount=type=cache,target=/root/.cache/uv \
     native_specs=$(grep -E "^(numpy|pandas|pydantic-core|jiter|httptools|pyyaml|markupsafe|uvloop)==" requirements.lock \
         | sed -e 's/ ; .*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//') && \
+    native_target="$(python -c 'import site; print(site.getsitepackages()[0])')" && \
     for spec in $native_specs; do \
         python -m pip install --no-cache-dir "$spec" \
             --only-binary=:all: \
             --platform manylinux2014_x86_64 \
             --python-version 3.14 \
-            --implementation cp; \
+            --implementation cp \
+            --target "$native_target"; \
     done && \
     uv pip sync /tmp/docker-requirements.lock \
         --no-install-package numpy \
