@@ -129,13 +129,24 @@ Path("/tmp/docker-requirements.lock").write_text("\n".join(lines) + "\n", encodi
 PY
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    pins=$(grep -E "^(numpy|pandas|pydantic-core|jiter|httptools|pyyaml|markupsafe|uvloop)==" requirements.lock \
-        | sed -e 's/ ; .*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '\n' ' ') && \
-    uv pip install --no-build \
-        --python-version 3.14 \
-        --python-platform x86_64-manylinux_2_17 \
-        $pins && \
-    uv pip sync /tmp/docker-requirements.lock
+    native_specs=$(grep -E "^(numpy|pandas|pydantic-core|jiter|httptools|pyyaml|markupsafe|uvloop)==" requirements.lock \
+        | sed -e 's/ ; .*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//') && \
+    for spec in $native_specs; do \
+        python -m pip install --no-cache-dir "$spec" \
+            --only-binary=:all: \
+            --platform manylinux2014_x86_64 \
+            --python-version 3.14 \
+            --implementation cp; \
+    done && \
+    uv pip sync /tmp/docker-requirements.lock \
+        --no-install-package numpy \
+        --no-install-package pandas \
+        --no-install-package pydantic-core \
+        --no-install-package jiter \
+        --no-install-package httptools \
+        --no-install-package pyyaml \
+        --no-install-package markupsafe \
+        --no-install-package uvloop
 
 # Copy the rest of the repo and install the package itself (no deps — they
 # were locked above, and we want a strict lock-respecting install).
