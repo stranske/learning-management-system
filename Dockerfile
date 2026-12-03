@@ -115,11 +115,24 @@ def runtime_packages(lock_path: Path, pyproject_path: Path) -> set[str]:
         queue.extend(children.get(parent, ()))
     return runtime
 
+NATIVE_SKIP = frozenset(
+    {
+        "numpy",
+        "pandas",
+        "pydantic_core",
+        "jiter",
+        "httptools",
+        "pyyaml",
+        "markupsafe",
+        "uvloop",
+    }
+)
+
 lock_path = Path("requirements.lock")
 runtime = runtime_packages(lock_path, Path("pyproject.toml"))
 lines = ["# Docker runtime install: requirements.lock pins without the dev extra closure."]
 for name, key, version, marker, _vias in parse_lock(lock_path):
-    if key not in runtime:
+    if key not in runtime or key in NATIVE_SKIP:
         continue
     line = f"{name}=={version}"
     if marker:
@@ -131,24 +144,20 @@ PY
 RUN --mount=type=cache,target=/root/.cache/uv \
     native_specs=$(grep -E "^(numpy|pandas|pydantic-core|jiter|httptools|pyyaml|markupsafe|uvloop)==" requirements.lock \
         | sed -e 's/ ; .*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//') && \
+    wheel_dir=/tmp/native-wheels && \
     native_target="$(python -c 'import site; print(site.getsitepackages()[0])')" && \
+    mkdir -p "$wheel_dir" && \
     for spec in $native_specs; do \
-        python -m pip install --no-cache-dir "$spec" \
+        python -m pip download --no-deps "$spec" \
             --only-binary=:all: \
-            --platform manylinux2014_x86_64 \
+            --platform manylinux_2_17_x86_64 \
             --python-version 3.14 \
             --implementation cp \
-            --target "$native_target"; \
+            -d "$wheel_dir" && \
+        python -m pip install --no-deps "$wheel_dir"/*.whl --target "$native_target" && \
+        rm -f "$wheel_dir"/*; \
     done && \
-    uv pip sync /tmp/docker-requirements.lock \
-        --no-install-package numpy \
-        --no-install-package pandas \
-        --no-install-package pydantic-core \
-        --no-install-package jiter \
-        --no-install-package httptools \
-        --no-install-package pyyaml \
-        --no-install-package markupsafe \
-        --no-install-package uvloop
+    uv pip sync /tmp/docker-requirements.lock
 
 # Copy the rest of the repo and install the package itself (no deps — they
 # were locked above, and we want a strict lock-respecting install).
