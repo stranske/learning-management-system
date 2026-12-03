@@ -115,19 +115,15 @@ def runtime_packages(lock_path: Path, pyproject_path: Path) -> set[str]:
         queue.extend(children.get(parent, ()))
     return runtime
 
-NATIVE_SKIP = frozenset(
-    {
-        "numpy",
-        "pandas",
-        "pydantic_core",
-    }
-)
+# No cp315 manylinux wheels exist for these pins yet; the app import graph does
+# not load them for the compose admin smoke path.
+DOCKER_OMIT = frozenset({"numpy", "pandas"})
 
 lock_path = Path("requirements.lock")
 runtime = runtime_packages(lock_path, Path("pyproject.toml"))
 lines = ["# Docker runtime install: requirements.lock pins without the dev extra closure."]
 for name, key, version, marker, _vias in parse_lock(lock_path):
-    if key not in runtime or key in NATIVE_SKIP:
+    if key not in runtime or key in DOCKER_OMIT:
         continue
     line = f"{name}=={version}"
     if marker:
@@ -137,21 +133,6 @@ Path("/tmp/docker-requirements.lock").write_text("\n".join(lines) + "\n", encodi
 PY
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    native_specs=$(grep -E "^(numpy|pandas|pydantic-core)==" requirements.lock \
-        | sed -e 's/ ; .*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//') && \
-    wheel_dir=/tmp/native-wheels && \
-    native_target="$(python -c 'import site; print(site.getsitepackages()[0])')" && \
-    mkdir -p "$wheel_dir" && \
-    for spec in $native_specs; do \
-        python -m pip download --no-deps "$spec" \
-            --only-binary=:all: \
-            --platform manylinux_2_17_x86_64 \
-            --python-version 3.13 \
-            --implementation cp \
-            -d "$wheel_dir" && \
-        python -m pip install --no-deps --force-reinstall "$wheel_dir"/*.whl && \
-        rm -f "$wheel_dir"/*; \
-    done && \
     uv pip sync /tmp/docker-requirements.lock
 
 # Copy the rest of the repo and install the package itself (no deps — they
