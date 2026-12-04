@@ -7,6 +7,7 @@ import tomllib
 from pathlib import Path
 
 import yaml
+from scripts.ci_local_parity import makefile_matches_reusable_ci_gates
 from scripts.sync_dev_dependencies import parse_env_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,6 +92,12 @@ def test_lockfiles_pin_synced_dev_tools_at_autofix_versions() -> None:
         for lock_name in LOCKFILES:
             lock_text = (ROOT / lock_name).read_text(encoding="utf-8")
             assert f"{package}=={version}" in lock_text, lock_name
+
+
+def test_makefile_recipes_match_reusable_ci_gates() -> None:
+    makefile = MAKEFILE.read_text(encoding="utf-8")
+    mismatches = makefile_matches_reusable_ci_gates(makefile)
+    assert not mismatches, "Makefile/CI drift:\n" + "\n".join(f"  - {m}" for m in mismatches)
 
 
 def test_makefile_invocations_match_tool_line_length() -> None:

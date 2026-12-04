@@ -10,6 +10,7 @@
 #   make typecheck      # mypy on src (matches CI)
 #   make test           # pytest with coverage (matches CI)
 #   make check          # lint + format-check + typecheck + test
+#   make tool-versions  # canonical pins vs installed dev tools (debug drift)
 
 PYTHON ?= python
 RUFF ?= ruff
@@ -20,7 +21,7 @@ PYTEST ?= pytest
 RUFF_EXCLUDES := --extend-exclude .workflows-lib
 BLACK_EXCLUDES := --exclude '(\.venv|\.workflows-lib|node_modules)'
 
-.PHONY: install lint format format-check typecheck test check clean
+.PHONY: install lint format format-check typecheck test check tool-versions clean
 
 install:
 	$(PYTHON) -m pip install --no-build-isolation -e ".[dev]"
@@ -29,10 +30,10 @@ lint:
 	$(RUFF) check $(RUFF_EXCLUDES) .
 
 format-check:
-	$(BLACK) --check --line-length 100 $(BLACK_EXCLUDES) .
+	$(BLACK) --check --line-length 99 $(BLACK_EXCLUDES) .
 
 format:
-	$(BLACK) --line-length 100 $(BLACK_EXCLUDES) .
+	$(BLACK) --line-length 99 $(BLACK_EXCLUDES) .
 	$(RUFF) check --fix $(RUFF_EXCLUDES) .
 
 typecheck:
@@ -42,6 +43,9 @@ test:
 	$(PYTEST)
 
 check: lint format-check typecheck test
+
+tool-versions:
+	$(PYTHON) scripts/report_dev_tool_versions.py
 
 clean:
 	rm -rf .pytest_cache .mypy_cache .ruff_cache .coverage coverage.xml
