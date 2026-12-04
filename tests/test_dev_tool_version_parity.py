@@ -6,6 +6,7 @@ import json
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 from scripts.ci_local_parity import makefile_matches_reusable_ci_gates
 from scripts.sync_dev_dependencies import parse_env_file
@@ -22,9 +23,10 @@ CI_CALLERS = (
 LOCKFILES = ("requirements.lock", "requirements-dev.lock")
 
 
-def test_sync_dev_dependencies_check_passes() -> None:
+def test_sync_dev_dependencies_check_passes(monkeypatch: pytest.MonkeyPatch) -> None:
     from scripts import sync_dev_dependencies as sdd
 
+    monkeypatch.chdir(ROOT)
     assert sdd.main(["--check", "--pin-file", str(PIN_FILE)]) == 0
 
 
