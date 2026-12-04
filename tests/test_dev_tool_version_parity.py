@@ -11,11 +11,14 @@ from scripts.sync_dev_dependencies import parse_env_file
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN_FILE = ROOT / ".github/workflows/autofix-versions.env"
+CI_PYTHON_VERSIONS = ROOT / ".github/workflows/ci-python-versions.env"
 WORKFLOWS = ROOT / ".github/workflows"
+MAKEFILE = ROOT / "Makefile"
 CI_CALLERS = (
     ("ci.yml", "python"),
     ("pr-00-gate.yml", "python-ci"),
 )
+LOCKFILES = ("requirements.lock", "requirements-dev.lock")
 
 
 def test_sync_dev_dependencies_check_passes() -> None:
@@ -51,7 +54,7 @@ def test_ci_callers_share_python_matrix_and_coverage_floor() -> None:
 def test_lockfiles_pin_coverage_at_autofix_version() -> None:
     pins = parse_env_file(PIN_FILE)
     expected = pins["COVERAGE_VERSION"]
-    for lock_name in ("requirements.lock", "requirements-dev.lock"):
+    for lock_name in LOCKFILES:
         lock_path = ROOT / lock_name
         line = next(
             stripped
@@ -59,3 +62,43 @@ def test_lockfiles_pin_coverage_at_autofix_version() -> None:
             if (stripped := raw.strip()).startswith("coverage==")
         )
         assert line == f"coverage=={expected}", lock_name
+
+
+def test_ci_python_versions_env_matches_reusable_callers() -> None:
+    managed = parse_env_file(CI_PYTHON_VERSIONS)
+    matrix = managed["CI_PYTHON_VERSIONS"].split(",")
+    assert matrix == ["3.13", "3.14"]
+    assert managed["CI_PYTHON_VERSION"] == "3.14"
+
+    loader = yaml.SafeLoader
+    workflow = yaml.load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"), Loader=loader)
+    inputs = workflow["jobs"]["python"]["with"]
+    assert json.loads(inputs["python-versions"]) == matrix
+    assert inputs["primary-python-version"] == managed["CI_PYTHON_VERSION"]
+
+
+def test_lockfiles_pin_synced_dev_tools_at_autofix_versions() -> None:
+    from scripts.sync_dev_dependencies import DEV_TOOL_PACKAGES
+
+    pins = parse_env_file(PIN_FILE)
+    synced_packages = {
+        DEV_TOOL_PACKAGES[key]: pins[key]
+        for key in pins
+        if key.endswith("_VERSION") and key in DEV_TOOL_PACKAGES
+    }
+    for package in ("black", "ruff", "mypy", "pytest", "coverage"):
+        version = synced_packages[package]
+        for lock_name in LOCKFILES:
+            lock_text = (ROOT / lock_name).read_text(encoding="utf-8")
+            assert f"{package}=={version}" in lock_text, lock_name
+
+
+def test_makefile_invocations_match_tool_line_length() -> None:
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    expected = pyproject["tool"]["black"]["line-length"]
+    assert pyproject["tool"]["ruff"]["line-length"] == expected
+
+    makefile = MAKEFILE.read_text(encoding="utf-8")
+    assert f"--line-length {expected}" in makefile
+    assert "--extend-exclude .workflows-lib" in makefile
+    assert "--exclude .workflows-lib" in makefile
