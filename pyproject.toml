@@ -1,3 +1,4 @@
+# closer-885 lock workflow smoke (no pin changes)
 [build-system]
 requires = ["setuptools", "wheel"]
 build-backend = "setuptools.build_meta"
