@@ -146,6 +146,8 @@ fail_under = 80
 target-version = "py313"
 line-length = 100
 src = ["src", "tests"]
+# Matches reusable-10-ci-python.yml (`ruff check --extend-exclude .workflows-lib`).
+extend-exclude = [".workflows-lib"]
 
 [tool.ruff.lint]
 select = [

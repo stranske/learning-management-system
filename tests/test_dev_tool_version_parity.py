@@ -11,6 +11,8 @@ from pathlib import Path
 import pytest
 import yaml
 from scripts.ci_local_parity import (
+    BLACK_LINE_LENGTH,
+    RUFF_EXTEND_EXCLUDE,
     WORKFLOWS_REUSABLE_CI_YAML,
     makefile_matches_reusable_ci_gates,
     reusable_workflow_gate_mismatches,
@@ -193,3 +195,16 @@ def test_makefile_invocations_match_tool_line_length() -> None:
     assert f"--line-length {expected}" in makefile
     assert "--extend-exclude .workflows-lib" in makefile
     assert "--exclude .workflows-lib" in makefile
+
+
+def test_pyproject_linter_config_matches_reusable_ci_gates() -> None:
+    """Bare ``ruff check`` / editor integrations use pyproject, not only the Makefile."""
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    black_cfg = pyproject["tool"]["black"]
+    ruff_cfg = pyproject["tool"]["ruff"]
+    assert black_cfg["line-length"] == int(BLACK_LINE_LENGTH)
+    assert ruff_cfg["line-length"] == int(BLACK_LINE_LENGTH)
+    extend = ruff_cfg.get("extend-exclude", [])
+    if isinstance(extend, str):
+        extend = [extend]
+    assert RUFF_EXTEND_EXCLUDE in extend
