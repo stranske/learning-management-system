@@ -30,10 +30,10 @@ lint:
 	$(RUFF) check $(RUFF_EXCLUDES) .
 
 format-check:
-	$(BLACK) --check --line-length 99 $(BLACK_EXCLUDES) .
+	$(BLACK) --check --line-length 100 $(BLACK_EXCLUDES) .
 
 format:
-	$(BLACK) --line-length 99 $(BLACK_EXCLUDES) .
+	$(BLACK) --line-length 100 $(BLACK_EXCLUDES) .
 	$(RUFF) check --fix $(RUFF_EXCLUDES) .
 
 typecheck:
