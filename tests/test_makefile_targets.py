@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from scripts.ci_local_parity import MAKEFILE_CHECK_DEPS
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MAKEFILE = REPO_ROOT / "Makefile"
 
@@ -43,13 +45,15 @@ def test_makefile_targets_have_recipes_or_deps() -> None:
 
 
 def test_check_target_runs_full_suite() -> None:
-    """`make check` must run every individual gate so it stays the single command."""
+    """`make check` must run every gate in reusable CI order (Black, Ruff, Mypy, pytest)."""
     text = _read_makefile()
     match = re.search(r"^check:\s*(.+)$", text, flags=re.MULTILINE)
     assert match, "check: line not found"
-    deps = match.group(1).split()
-    for required in ("lint", "format-check", "typecheck", "test"):
-        assert required in deps, f"`make check` must depend on {required}"
+    deps = tuple(match.group(1).split())
+    assert deps == MAKEFILE_CHECK_DEPS, (
+        "`make check` prerequisite order must match reusable-10-ci-python "
+        f"(expected {MAKEFILE_CHECK_DEPS!r}, found {deps!r})"
+    )
 
 
 def test_install_target_uses_no_build_isolation() -> None:

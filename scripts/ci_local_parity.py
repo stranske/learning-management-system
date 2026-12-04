@@ -20,6 +20,9 @@ MYPY_CONFIG_FILE = "pyproject.toml"
 MYPY_EXCLUDE = ".workflows-lib"
 MYPY_TARGETS = ("src",)
 
+# reusable-10-ci-python.yml gate step order within the lint/format/typecheck job.
+MAKEFILE_CHECK_DEPS = ("format-check", "lint", "typecheck", "test")
+
 WORKFLOWS_REUSABLE_CI_YAML = (
     "https://raw.githubusercontent.com/stranske/Workflows/main/"
     ".github/workflows/reusable-10-ci-python.yml"
@@ -63,6 +66,20 @@ def reusable_workflow_gate_mismatches(workflow_text: str) -> list[str]:
             errors.append(f"reusable workflow mypy step missing {fragment!r}")
 
     return errors
+
+
+def makefile_check_order_mismatches(makefile_text: str) -> list[str]:
+    """Return mismatches between ``check:`` prerequisites and reusable CI gate order."""
+    match = re.search(r"^check:\s*(.+)$", makefile_text, flags=re.MULTILINE)
+    if not match:
+        return ["Makefile missing check: target"]
+    deps = tuple(match.group(1).split())
+    if deps == MAKEFILE_CHECK_DEPS:
+        return []
+    return [
+        "make check prerequisites must match reusable CI gate order "
+        f"{MAKEFILE_CHECK_DEPS!r} (found {deps!r})"
+    ]
 
 
 def makefile_matches_reusable_ci_gates(makefile_text: str) -> list[str]:

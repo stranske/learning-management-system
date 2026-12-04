@@ -14,6 +14,7 @@ from scripts.ci_local_parity import (
     BLACK_LINE_LENGTH,
     RUFF_EXTEND_EXCLUDE,
     WORKFLOWS_REUSABLE_CI_YAML,
+    makefile_check_order_mismatches,
     makefile_matches_reusable_ci_gates,
     reusable_workflow_gate_mismatches,
 )
@@ -139,6 +140,14 @@ def test_makefile_recipes_match_reusable_ci_gates() -> None:
     makefile = MAKEFILE.read_text(encoding="utf-8")
     mismatches = makefile_matches_reusable_ci_gates(makefile)
     assert not mismatches, "Makefile/CI drift:\n" + "\n".join(f"  - {m}" for m in mismatches)
+
+
+def test_makefile_check_order_matches_reusable_ci_gates() -> None:
+    makefile = MAKEFILE.read_text(encoding="utf-8")
+    mismatches = makefile_check_order_mismatches(makefile)
+    assert not mismatches, "Makefile check order drift:\n" + "\n".join(
+        f"  - {m}" for m in mismatches
+    )
 
 
 @pytest.fixture(scope="module")

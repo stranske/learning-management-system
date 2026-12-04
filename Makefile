@@ -9,7 +9,7 @@
 #   make format         # black (apply fixes)
 #   make typecheck      # mypy on src (matches CI)
 #   make test           # pytest with coverage (matches CI)
-#   make check          # lint + format-check + typecheck + test
+#   make check          # format-check + lint + typecheck + test (reusable CI order)
 #   make tool-versions  # canonical pins vs installed dev tools (debug drift)
 #   make dev-tool-parity  # sync/check pins + parity tests (matches CI tool surfaces)
 
@@ -43,7 +43,7 @@ typecheck:
 test:
 	$(PYTEST)
 
-check: lint format-check typecheck test
+check: format-check lint typecheck test
 
 tool-versions:
 	$(PYTHON) scripts/report_dev_tool_versions.py
