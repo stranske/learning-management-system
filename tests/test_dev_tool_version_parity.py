@@ -206,6 +206,17 @@ def test_makefile_invocations_match_tool_line_length() -> None:
     assert "--exclude .workflows-lib" in makefile
 
 
+def test_local_checks_doc_matches_ci_python_matrix() -> None:
+    """Developer docs must describe the same Python matrix as ci-python-versions.env."""
+    doc_path = ROOT / "docs/development/local-checks.md"
+    doc = doc_path.read_text(encoding="utf-8")
+    managed = parse_env_file(CI_PYTHON_VERSIONS)
+    for version in managed["CI_PYTHON_VERSIONS"].split(","):
+        assert version in doc, f"missing CI Python {version!r} in {doc_path}"
+    assert managed["CI_PYTHON_VERSION"] in doc
+    assert "3.12" not in doc, "local-checks.md still documents a retired CI Python version"
+
+
 def test_pyproject_linter_config_matches_reusable_ci_gates() -> None:
     """Bare ``ruff check`` / editor integrations use pyproject, not only the Makefile."""
     pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
