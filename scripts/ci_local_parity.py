@@ -20,6 +20,50 @@ MYPY_CONFIG_FILE = "pyproject.toml"
 MYPY_EXCLUDE = ".workflows-lib"
 MYPY_TARGETS = ("src",)
 
+WORKFLOWS_REUSABLE_CI_YAML = (
+    "https://raw.githubusercontent.com/stranske/Workflows/main/"
+    ".github/workflows/reusable-10-ci-python.yml"
+)
+
+
+def reusable_workflow_gate_mismatches(workflow_text: str) -> list[str]:
+    """Return drift between canonical constants and stranske/Workflows reusable CI gates."""
+    errors: list[str] = []
+
+    black_matches = re.findall(
+        r"black --check --line-length (\d+) --exclude '([^']+)' \.",
+        workflow_text,
+    )
+    if not black_matches:
+        errors.append("reusable workflow missing expected black --check invocation")
+    else:
+        line_length, exclude = black_matches[0]
+        if line_length != BLACK_LINE_LENGTH:
+            errors.append(
+                "reusable Black line-length drift "
+                f"(local {BLACK_LINE_LENGTH!r}, workflow {line_length!r})"
+            )
+        if exclude != BLACK_EXCLUDE_GLOB:
+            errors.append(
+                "reusable Black exclude drift "
+                f"(local {BLACK_EXCLUDE_GLOB!r}, workflow {exclude!r})"
+            )
+
+    ruff_marker = f"--extend-exclude {RUFF_EXTEND_EXCLUDE}"
+    if ruff_marker not in workflow_text:
+        errors.append(f"reusable workflow missing ruff invocation with {ruff_marker!r}")
+
+    mypy_fragments = (
+        'args+=("--config-file" "pyproject.toml")',
+        'args+=("--exclude" ".workflows-lib")',
+        f"${{INPUT_TYPECHECK_PATHS:-{MYPY_TARGETS[0]}}}",
+    )
+    for fragment in mypy_fragments:
+        if fragment not in workflow_text:
+            errors.append(f"reusable workflow mypy step missing {fragment!r}")
+
+    return errors
+
 
 def makefile_matches_reusable_ci_gates(makefile_text: str) -> list[str]:
     """Return human-readable mismatches between Makefile recipes and CI gates."""

@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import json
 import tomllib
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import pytest
 import yaml
-from scripts.ci_local_parity import makefile_matches_reusable_ci_gates
+from scripts.ci_local_parity import (
+    WORKFLOWS_REUSABLE_CI_YAML,
+    makefile_matches_reusable_ci_gates,
+    reusable_workflow_gate_mismatches,
+)
 from scripts.sync_dev_dependencies import parse_env_file
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -100,6 +106,28 @@ def test_makefile_recipes_match_reusable_ci_gates() -> None:
     makefile = MAKEFILE.read_text(encoding="utf-8")
     mismatches = makefile_matches_reusable_ci_gates(makefile)
     assert not mismatches, "Makefile/CI drift:\n" + "\n".join(f"  - {m}" for m in mismatches)
+
+
+@pytest.fixture(scope="module")
+def workflows_reusable_ci_yaml() -> str:
+    request = urllib.request.Request(
+        WORKFLOWS_REUSABLE_CI_YAML,
+        headers={"User-Agent": "lms-dev-tool-parity-test"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.URLError as exc:
+        pytest.skip(f"Workflows reusable CI workflow unavailable: {exc}")
+
+
+def test_workflows_reusable_ci_gates_match_local_parity_constants(
+    workflows_reusable_ci_yaml: str,
+) -> None:
+    mismatches = reusable_workflow_gate_mismatches(workflows_reusable_ci_yaml)
+    assert not mismatches, "Workflows/consumer CI drift:\n" + "\n".join(
+        f"  - {m}" for m in mismatches
+    )
 
 
 def test_makefile_invocations_match_tool_line_length() -> None:
