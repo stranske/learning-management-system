@@ -15,7 +15,7 @@ from scripts.ci_local_parity import (
     makefile_matches_reusable_ci_gates,
     reusable_workflow_gate_mismatches,
 )
-from scripts.sync_dev_dependencies import parse_env_file
+from scripts.sync_dev_dependencies import parse_env_file, pinned_dev_tools
 
 ROOT = Path(__file__).resolve().parents[1]
 PIN_FILE = ROOT / ".github/workflows/autofix-versions.env"
@@ -27,6 +27,17 @@ CI_CALLERS = (
     ("pr-00-gate.yml", "python-ci"),
 )
 LOCKFILES = ("requirements.lock", "requirements-dev.lock")
+WORKFLOWS_CI_TEMPLATE_YAML = (
+    "https://raw.githubusercontent.com/stranske/Workflows/main/"
+    "templates/consumer-repo/.github/workflows/ci.yml"
+)
+SHARED_CI_TEMPLATE_WITH_KEYS = (
+    "python-versions",
+    "typecheck",
+    "coverage",
+    "coverage-python-version",
+    "coverage-min",
+)
 
 
 def test_sync_dev_dependencies_check_passes(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,17 +106,60 @@ def test_lockfiles_pin_synced_dev_tools_at_autofix_versions() -> None:
         for key in pins
         if key.endswith("_VERSION") and key in DEV_TOOL_PACKAGES
     }
-    for package in ("black", "ruff", "mypy", "pytest", "coverage"):
+    # isort/docformatter are governed by autofix pins but not always emitted into uv locks.
+    lockfile_packages = (
+        "black",
+        "ruff",
+        "mypy",
+        "pytest",
+        "pytest-cov",
+        "pytest-xdist",
+        "coverage",
+    )
+    for package in lockfile_packages:
         version = synced_packages[package]
         for lock_name in LOCKFILES:
             lock_text = (ROOT / lock_name).read_text(encoding="utf-8")
             assert f"{package}=={version}" in lock_text, lock_name
 
 
+def test_reusable_ci_effective_tool_pins_match_autofix_versions() -> None:
+    """reusable-10-ci-python sources ci-python-versions.env then autofix-versions.env."""
+    ci = parse_env_file(CI_PYTHON_VERSIONS)
+    pins = parse_env_file(PIN_FILE)
+    effective = dict(ci)
+    effective.update(pins)
+    for env_key in pinned_dev_tools(pins):
+        assert effective[env_key] == pins[env_key]
+
+
 def test_makefile_recipes_match_reusable_ci_gates() -> None:
     makefile = MAKEFILE.read_text(encoding="utf-8")
     mismatches = makefile_matches_reusable_ci_gates(makefile)
     assert not mismatches, "Makefile/CI drift:\n" + "\n".join(f"  - {m}" for m in mismatches)
+
+
+@pytest.fixture(scope="module")
+def workflows_ci_template_yaml() -> str:
+    request = urllib.request.Request(
+        WORKFLOWS_CI_TEMPLATE_YAML,
+        headers={"User-Agent": "lms-dev-tool-parity-test"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return response.read().decode("utf-8")
+    except urllib.error.URLError as exc:
+        pytest.skip(f"Workflows CI template unavailable: {exc}")
+
+
+def test_ci_yml_shared_inputs_match_workflows_template(workflows_ci_template_yaml: str) -> None:
+    loader = yaml.SafeLoader
+    local = yaml.load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"), Loader=loader)
+    template = yaml.load(workflows_ci_template_yaml, Loader=loader)
+    local_with = local["jobs"]["python"]["with"]
+    template_with = template["jobs"]["python"]["with"]
+    for key in SHARED_CI_TEMPLATE_WITH_KEYS:
+        assert local_with[key] == template_with[key]
 
 
 @pytest.fixture(scope="module")
