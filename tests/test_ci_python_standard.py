@@ -101,7 +101,7 @@ def test_duplicate_runtime_mapping_cannot_hide_a_pin() -> None:
 
 
 @pytest.mark.parametrize("job", ["compose-smoke", "fork-status-replay"])
-@pytest.mark.parametrize("version", ["3.12", "3.13"])
+@pytest.mark.parametrize("version", ["3.12", "3.13", "3.15"])
 def test_named_guard_rejects_standalone_runtime_regression(
     workflow_copy: Path, job: str, version: str
 ) -> None:
