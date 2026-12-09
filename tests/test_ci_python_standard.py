@@ -77,6 +77,41 @@ def test_workflow_python_pins_follow_standard() -> None:
             assert step["with"]["python-version"] == "3.14", job
 
 
+def test_gate_standalone_pins_match_managed_primary_runtime() -> None:
+    """Regression for the 3.15 Gate bump (#900) that broke Python CI (#903).
+
+    Renovate raised the standalone ``setup-python`` pins in the Gate's
+    compose-smoke and fork-status-replay jobs to 3.15 while the managed
+    standard (``ci-python-versions.env``) stayed on 3.14. That made
+    ``Python CI / python 3.13`` (and 3.14) fail on main and on the sync
+    PR #902. The standalone pins must always equal the managed primary
+    runtime, whatever that runtime is, so a future bump is caught here
+    by name instead of only as a hard-coded 3.14 mismatch.
+    """
+    versions_env = (WORKFLOWS / "ci-python-versions.env").read_text()
+    managed = dict(
+        line.split("=", 1)
+        for line in versions_env.splitlines()
+        if "=" in line and not line.startswith("#")
+    )
+    primary = managed["CI_PYTHON_VERSION"]
+    assert primary in managed["CI_PYTHON_VERSIONS"].split(",")
+
+    ci = yaml.load((WORKFLOWS / "ci.yml").read_text(), Loader=WorkflowLoader)
+    assert ci["jobs"]["python"]["with"]["primary-python-version"] == primary
+
+    gate = yaml.load((WORKFLOWS / "pr-00-gate.yml").read_text(), Loader=WorkflowLoader)
+    for job in ("compose-smoke", "fork-status-replay"):
+        setup_steps = [
+            step
+            for step in gate["jobs"][job]["steps"]
+            if step.get("uses", "").startswith("actions/setup-python@")
+        ]
+        assert setup_steps, f"{job}: missing setup-python step"
+        for step in setup_steps:
+            assert step["with"]["python-version"] == primary, job
+
+
 @pytest.mark.parametrize("key", sorted(RUNTIME_KEYS))
 @pytest.mark.parametrize(
     "value", ['"3.12"', "3.12", "3.12.9", '\'["3.12", "3.14"]\'', "[3.12, '3.14']"]
@@ -101,7 +136,7 @@ def test_duplicate_runtime_mapping_cannot_hide_a_pin() -> None:
 
 
 @pytest.mark.parametrize("job", ["compose-smoke", "fork-status-replay"])
-@pytest.mark.parametrize("version", ["3.12", "3.13"])
+@pytest.mark.parametrize("version", ["3.12", "3.13", "3.15"])
 def test_named_guard_rejects_standalone_runtime_regression(
     workflow_copy: Path, job: str, version: str
 ) -> None:
