@@ -16,6 +16,7 @@ from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
 from lms.llm.interaction_policy import InteractionContext, PolicyDecision
 from lms.llm.models import LearningInteractionSkill, LLMFeedbackEvent, LLMSession
 from lms.llm.providers import FakeProvider
+from lms.llm.redaction import REDACTED
 
 
 def _llm_session(db_session: Session, *, trace_class: str = "formative") -> LLMSession:
@@ -230,12 +231,13 @@ def test_weekly_review_persist_the_effective_trace_class_on_automatic_study_feed
     """Automatic study feedback persists the linked session's effective trace class and body rule."""
     client, session_factory = api_client
     evidence_grade_text = "Compare your recalled definition against the rubric criteria."
-    mostly_pii_text = "alice@x.com bob@y.com carol@z.com dave@q.com"
+    mostly_pii_text = "a@example.com b@example.com c@example.com d@example.com"
+    control_email = "learner@example.com"
 
     def _responder(_model: str, prompt: str) -> str:
         if "DEMOTE_TO_EPHEMERAL" in prompt:
             return mostly_pii_text
-        return evidence_grade_text
+        return f"{evidence_grade_text} Send your notes to {control_email}."
 
     def _evidence_grade_policy(context: InteractionContext) -> PolicyDecision:
         return PolicyDecision(
@@ -272,6 +274,7 @@ def test_weekly_review_persist_the_effective_trace_class_on_automatic_study_feed
 
     assert demoted_session is not None
     assert demoted_event is not None
+    assert demoted_event.llm_session_id == demoted_session.id
     assert demoted_session.trace_class == "ephemeral"
     assert demoted_event.trace_class == "ephemeral"
     assert demoted_event.trace_class == demoted_session.trace_class
@@ -306,10 +309,11 @@ def test_weekly_review_persist_the_effective_trace_class_on_automatic_study_feed
 
     assert control_session is not None
     assert control_event is not None
+    assert control_event.llm_session_id == control_session.id
     assert control_session.trace_class == "evidence-grade"
     assert control_event.trace_class == "evidence-grade"
     assert control_event.trace_class == control_session.trace_class
-    assert control_event.event_body == evidence_grade_text
+    assert control_event.event_body == f"{evidence_grade_text} Send your notes to {REDACTED}."
 
     control_list = client.get(
         "/llm/feedback-events",
