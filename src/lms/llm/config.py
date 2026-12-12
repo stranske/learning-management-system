@@ -17,8 +17,8 @@ from decimal import Decimal, InvalidOperation
 from lms.llm.models import LLM_MODES
 
 DEFAULT_MODE_MODELS: Mapping[str, str] = {
-    "study-coach": "claude-haiku-4-5",
-    "practice": "claude-haiku-4-5",
+    "study-coach": "claude-haiku-5-5",
+    "practice": "claude-haiku-5-5",
     "transfer": "claude-sonnet-5-5",
     "authoring-assist": "claude-sonnet-5-5",
 }
@@ -48,9 +48,9 @@ class LLMConfig:
         """Return ``(provider_name_or_None, model_name)`` for the given mode.
 
         When the model string uses ``provider:model`` notation (e.g.
-        ``anthropic:claude-sonnet-4-5``), the provider prefix is split out and
+        ``anthropic:claude-sonnet-5-5``), the provider prefix is split out and
         returned as the first element. A bare model string (e.g.
-        ``claude-haiku-4-5``) returns ``None`` as the provider so the caller
+        ``claude-haiku-5-5``) returns ``None`` as the provider so the caller
         falls back to ``config.default_provider``.
         """
         raw = self.model_for(mode)

@@ -461,7 +461,7 @@ def main() -> None:
             api_key = get_settings().anthropic_api_key
             providers, default_provider = build_default_providers(anthropic_api_key=api_key)
             authoring_model = (
-                "claude-haiku-4-5" if default_provider == "anthropic" else "fake-authoring-model"
+                "claude-haiku-5-5" if default_provider == "anthropic" else "fake-authoring-model"
             )
             config = load_runtime_llm_config(
                 default_provider=default_provider,
@@ -634,9 +634,7 @@ def main() -> None:
         except (ExportImportError, SQLAlchemyError) as exc:
             raise SystemExit(f"import failed: {exc}") from exc
         mode = "dry run" if summary.dry_run else "apply"
-        import_counts = " ".join(
-            f"{key}={value}" for key, value in sorted(summary.counts.items())
-        )
+        import_counts = " ".join(f"{key}={value}" for key, value in sorted(summary.counts.items()))
         print(f"import {mode} complete: {import_counts}")
         return
     if args.command == "demo":

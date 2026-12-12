@@ -152,6 +152,7 @@ class FakeProvider:
 _ANTHROPIC_PRICES_USD_PER_MTOKENS: Mapping[str, tuple[float, float]] = {
     # (input_usd_per_mtokens, output_usd_per_mtokens)
     "claude-haiku-4-5": (1.00, 5.00),
+    "claude-haiku-5-5": (0.10, 0.50),
     "claude-sonnet-4-5": (3.00, 15.00),
     "claude-sonnet-4-6": (3.00, 15.00),
     "claude-sonnet-4-7": (3.00, 15.00),
@@ -186,7 +187,11 @@ def _anthropic_cost_micro_usd(
     Micro-USD (1e-6 USD) is the LMS-wide accounting unit because integer math
     avoids float-drift in budget preflight comparisons.
     """
-    input_price, output_price = _ANTHROPIC_PRICES_USD_PER_MTOKENS.get(model, _DEFAULT_PRICE)
+    if model == "claude-haiku-5-5" and input_tokens > 100_000:
+        # The higher rates apply to the entire request above the prompt threshold.
+        input_price, output_price = 0.50, 2.50
+    else:
+        input_price, output_price = _ANTHROPIC_PRICES_USD_PER_MTOKENS.get(model, _DEFAULT_PRICE)
     # price is USD per million tokens; convert to micro-USD per token:
     # (USD/M tokens) * 1e6 micro/USD / 1e6 tokens/M = micro-USD per token.
     input_micro_per_token = input_price
@@ -283,6 +288,9 @@ class AnthropicProvider:
             call_kwargs["timeout"] = timeout_seconds
         if model in _BETWEEN_TOOLS_THINKING_MODELS:
             call_kwargs["thinking"] = {"type": "between_tools"}
+        elif model == "claude-haiku-5-5":
+            # Keep the single-turn token budget available for the answer.
+            call_kwargs["thinking"] = {"type": "disabled"}
         message = self._create_with_retry(client, call_kwargs)
 
         # The SDK returns a list of content blocks; the common case is one

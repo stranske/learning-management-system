@@ -112,6 +112,13 @@ def test_load_llm_config_from_env_uses_env_overrides() -> None:
     assert config.global_daily_cap_micro_usd == 12345
 
 
+@pytest.mark.parametrize("mode", ["study-coach", "practice"])
+def test_learning_modes_default_to_haiku_5_5(mode: str) -> None:
+    config = load_llm_config_from_env({"LLM_DEFAULT_PROVIDER": "anthropic"})
+
+    assert config.provider_and_model_for(mode) == (None, "claude-haiku-5-5")
+
+
 def test_load_llm_config_honors_render_budget_usd_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("LLM_DAILY_CAP_MICRO_USD", raising=False)
     monkeypatch.setenv("LLM_DAILY_BUDGET_USD", "2.50")
@@ -421,7 +428,7 @@ def test_default_api_client_applies_runtime_policy(
     client = llm_api._default_client()
 
     expected_provider = "anthropic" if api_key else "fake"
-    expected_default = "claude-haiku-4-5" if api_key else "fake-learning-policy"
+    expected_default = "claude-haiku-5-5" if api_key else "fake-learning-policy"
     assert client.config.default_provider == expected_provider
     assert isinstance(client.providers["fake"], FakeProvider)
     assert ("anthropic" in client.providers) == bool(api_key)
@@ -837,7 +844,7 @@ def test_http_sessions_explicit_fake_override_stays_deterministic(
     assert stored is not None
     assert stored.provider == "fake"
     # The configured key selects model defaults; the override selects the adapter.
-    assert stored.model == "claude-haiku-4-5"
+    assert stored.model == "claude-haiku-5-5"
 
 
 def test_http_sessions_no_key_without_override_stays_deterministic(
