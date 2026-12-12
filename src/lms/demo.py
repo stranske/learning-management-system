@@ -25,9 +25,16 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import Select
 
+from lms.auth.repository import get_user_by_username
+from lms.demo_seed import (
+    is_synthetic_demo_seed_source_reference,
+    source_attribution_flags,
+)
 from lms.evidence.models import Attempt, EvidenceRecord
+from lms.graphs.models import KnowledgeNode
+from lms.learners.repository import list_learners_for_user
 from lms.llm.models import LLMSession
-from lms.prompts.models import Prompt
+from lms.prompts.models import Prompt, prompt_source_references
 from lms.scheduling.models import ReviewQueueItem
 from lms.sources.models import SourceReference
 
@@ -325,6 +332,310 @@ def render_live_demo_summary(summary: DemoLiveSummary) -> str:
         f"daily_cost_micro_usd={summary.daily_cost_micro_usd}",
     ]
     return "\n".join(lines)
+
+
+DEMO_OWNER_SLICE_CRITERIA: tuple[str, ...] = (
+    "1_import_notes",
+    "2_retrieval_prompts",
+    "3_attempts_and_evidence",
+    "4_review_queue_and_inspect",
+    "5_study_coach_sessions",
+)
+
+
+@dataclass(frozen=True)
+class DemoOwnerSliceSelection:
+    """Explicit owner/topic/source scope for ``lms demo status`` (issue #913)."""
+
+    owner_username: str
+    topic_ids: tuple[str, ...]
+    source_reference_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DemoOwnerSliceCriterion:
+    """Attributable progress for one Minimum Demo criterion (1–5)."""
+
+    key: str
+    verified_count: int
+    selected_count: int
+    missing_ids: tuple[str, ...]
+    ambiguous_ids: tuple[str, ...]
+    excluded_seed_count: int
+
+
+@dataclass(frozen=True)
+class DemoOwnerSliceStatus:
+    """Read-only Minimum Demo evidence for a selected personal owner slice."""
+
+    owner_username: str
+    learner_id: str
+    selected_topic_ids: tuple[str, ...]
+    selected_source_reference_ids: tuple[str, ...]
+    criteria: tuple[DemoOwnerSliceCriterion, ...]
+    retention_protocol: str
+
+
+def compute_owner_slice_demo_status(
+    session: Session,
+    selection: DemoOwnerSliceSelection,
+) -> DemoOwnerSliceStatus:
+    """Aggregate verifiable evidence for criteria 1–5 without writing rows."""
+    user = get_user_by_username(session, selection.owner_username)
+    if user is None:
+        raise ValueError(f"unknown owner username: {selection.owner_username}")
+
+    learners = list_learners_for_user(session, user_id=user.id)
+    if not learners:
+        raise ValueError(f"owner {selection.owner_username} has no learner profile")
+    learner = learners[0]
+    learner_id = learner.id
+
+    topic_ids = tuple(dict.fromkeys(selection.topic_ids))
+    source_ids = tuple(dict.fromkeys(selection.source_reference_ids))
+
+    topics = {
+        row.id: row
+        for row in session.scalars(
+            select(KnowledgeNode).where(KnowledgeNode.id.in_(topic_ids))
+        ).all()
+    }
+    missing_topics = tuple(topic_id for topic_id in topic_ids if topic_id not in topics)
+
+    sources = {
+        row.id: row
+        for row in session.scalars(
+            select(SourceReference).where(SourceReference.id.in_(source_ids))
+        ).all()
+    }
+    missing_sources = tuple(source_id for source_id in source_ids if source_id not in sources)
+
+    topic_verified: list[str] = []
+    topic_ambiguous: list[str] = []
+    topic_missing_link: list[str] = []
+    excluded_seed_topics = 0
+
+    for topic_id in topic_ids:
+        node = topics.get(topic_id)
+        if node is None:
+            continue
+        linked_source_id = node.source_reference_id
+        if linked_source_id is None or linked_source_id not in source_ids:
+            topic_missing_link.append(topic_id)
+            continue
+        source = sources[linked_source_id]
+        excluded_seed, ambiguous = source_attribution_flags(session, source_reference=source)
+        if excluded_seed:
+            excluded_seed_topics += 1
+            continue
+        if ambiguous:
+            topic_ambiguous.append(topic_id)
+            continue
+        topic_verified.append(topic_id)
+
+    source_verified: list[str] = []
+    source_ambiguous: list[str] = []
+    source_excluded_seed = 0
+    for source_id in source_ids:
+        source = sources.get(source_id)
+        if source is None:
+            continue
+        excluded_seed, ambiguous = source_attribution_flags(session, source_reference=source)
+        if excluded_seed or is_synthetic_demo_seed_source_reference(source):
+            source_excluded_seed += 1
+            continue
+        if ambiguous:
+            source_ambiguous.append(source_id)
+            continue
+        if any(
+            topics.get(topic_id) is not None
+            and topics[topic_id].source_reference_id == source_id
+            for topic_id in topic_ids
+        ):
+            source_verified.append(source_id)
+
+    verified_topic_set = frozenset(topic_verified)
+
+    prompt_rows = session.scalars(
+        select(Prompt)
+        .where(Prompt.target_node_id.in_(topic_ids))
+        .where(Prompt.status == "published")
+    ).all()
+    attributable_prompt_ids: list[str] = []
+    for prompt in prompt_rows:
+        if prompt.target_node_id not in verified_topic_set:
+            continue
+        cited = [
+            row[0]
+            for row in session.execute(
+                select(prompt_source_references.c.source_reference_id).where(
+                    prompt_source_references.c.prompt_id == prompt.id
+                )
+            ).all()
+        ]
+        if not cited:
+            continue
+        if any(source_id in source_verified for source_id in cited):
+            attributable_prompt_ids.append(prompt.id)
+
+    if attributable_prompt_ids:
+        attempt_rows = list(
+            session.scalars(
+                select(Attempt)
+                .where(Attempt.learner_id == learner_id)
+                .where(Attempt.prompt_id.in_(attributable_prompt_ids))
+            ).all()
+        )
+    else:
+        attempt_rows = []
+    attempt_ids = [row.id for row in attempt_rows]
+
+    if attempt_ids:
+        evidence_rows = list(
+            session.scalars(
+                select(EvidenceRecord)
+                .where(EvidenceRecord.learner_id == learner_id)
+                .where(EvidenceRecord.attempt_id.in_(attempt_ids))
+            ).all()
+        )
+    else:
+        evidence_rows = []
+    verbose_evidence_node_ids: set[str] = set()
+    for record in evidence_rows:
+        if record.knowledge_node_id not in verified_topic_set:
+            continue
+        if not _evidence_record_is_verbose(record):
+            continue
+        verbose_evidence_node_ids.add(record.knowledge_node_id)
+
+    review_rows = session.scalars(
+        select(ReviewQueueItem)
+        .where(ReviewQueueItem.learner_id == learner_id)
+        .where(ReviewQueueItem.knowledge_node_id.in_(topic_ids))
+    ).all()
+    review_verified_nodes = {
+        row.knowledge_node_id
+        for row in review_rows
+        if row.knowledge_node_id in verified_topic_set
+    }
+
+    study_coach_count = _scalar_count(
+        session,
+        select(func.count(LLMSession.id))
+        .where(LLMSession.learner_id == learner_id)
+        .where(LLMSession.mode == "study-coach"),
+    )
+    study_coach_missing_topics = tuple(topic_verified[study_coach_count:])
+
+    source_unattributed = tuple(
+        source_id
+        for source_id in source_ids
+        if source_id in sources
+        and source_id not in source_verified
+        and source_id not in source_ambiguous
+        and not is_synthetic_demo_seed_source_reference(sources[source_id])
+    )
+
+    criteria = (
+        DemoOwnerSliceCriterion(
+            key=DEMO_OWNER_SLICE_CRITERIA[0],
+            verified_count=len(source_verified),
+            selected_count=len(source_ids),
+            missing_ids=missing_sources + source_unattributed,
+            ambiguous_ids=tuple(source_ambiguous),
+            excluded_seed_count=source_excluded_seed,
+        ),
+        DemoOwnerSliceCriterion(
+            key=DEMO_OWNER_SLICE_CRITERIA[1],
+            verified_count=len(attributable_prompt_ids),
+            selected_count=len(verified_topic_set) * 3,
+            missing_ids=missing_topics + tuple(topic_missing_link),
+            ambiguous_ids=tuple(topic_ambiguous),
+            excluded_seed_count=excluded_seed_topics,
+        ),
+        DemoOwnerSliceCriterion(
+            key=DEMO_OWNER_SLICE_CRITERIA[2],
+            verified_count=len(
+                [
+                    record
+                    for record in evidence_rows
+                    if record.knowledge_node_id in verified_topic_set
+                    and _evidence_record_is_verbose(record)
+                ]
+            ),
+            selected_count=len(attributable_prompt_ids),
+            missing_ids=tuple(
+                prompt_id
+                for prompt_id in attributable_prompt_ids
+                if prompt_id
+                not in {attempt.prompt_id for attempt in attempt_rows}
+            ),
+            ambiguous_ids=(),
+            excluded_seed_count=0,
+        ),
+        DemoOwnerSliceCriterion(
+            key=DEMO_OWNER_SLICE_CRITERIA[3],
+            verified_count=len(review_verified_nodes.union(verbose_evidence_node_ids)),
+            selected_count=len(verified_topic_set),
+            missing_ids=tuple(
+                topic_id
+                for topic_id in verified_topic_set
+                if topic_id not in review_verified_nodes
+                and topic_id not in verbose_evidence_node_ids
+            ),
+            ambiguous_ids=tuple(topic_ambiguous),
+            excluded_seed_count=excluded_seed_topics,
+        ),
+        DemoOwnerSliceCriterion(
+            key=DEMO_OWNER_SLICE_CRITERIA[4],
+            verified_count=study_coach_count,
+            selected_count=len(verified_topic_set),
+            missing_ids=study_coach_missing_topics,
+            ambiguous_ids=(),
+            excluded_seed_count=0,
+        ),
+    )
+
+    return DemoOwnerSliceStatus(
+        owner_username=selection.owner_username,
+        learner_id=learner_id,
+        selected_topic_ids=topic_ids,
+        selected_source_reference_ids=source_ids,
+        criteria=criteria,
+        retention_protocol="manual — criterion 6 defers to docs/handoff/demo-retention-protocol.md",
+    )
+
+
+def render_owner_slice_demo_status(status: DemoOwnerSliceStatus) -> str:
+    """Render :class:`DemoOwnerSliceStatus` for CLI output (read-only)."""
+    lines = [
+        "minimum demo status: ok",
+        f"owner={status.owner_username}",
+        f"learner_id={status.learner_id}",
+        f"topics_selected={len(status.selected_topic_ids)}",
+        f"sources_selected={len(status.selected_source_reference_ids)}",
+        f"retention_protocol={status.retention_protocol}",
+        "criteria:",
+    ]
+    for row in status.criteria:
+        lines.append(
+            f"- {row.key}: verified={row.verified_count}/{row.selected_count} "
+            f"excluded_seed={row.excluded_seed_count} "
+            f"missing={','.join(row.missing_ids) or '-'} "
+            f"ambiguous={','.join(row.ambiguous_ids) or '-'}"
+        )
+    return "\n".join(lines)
+
+
+def _evidence_record_is_verbose(record: EvidenceRecord) -> bool:
+    """True when the row carries the Minimum Demo verbose evidence signals."""
+    return bool(
+        record.evidence_kind
+        and record.knowledge_node_id
+        and record.knowledge_type
+        and record.demand_level
+        and (record.normalized_score is not None or record.correctness is not None)
+    )
 
 
 def _scalar_count(session: Session, stmt: Select[Any]) -> int:

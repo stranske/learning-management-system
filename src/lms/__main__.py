@@ -15,10 +15,13 @@ from sqlalchemy.exc import SQLAlchemyError
 from lms.auth.models import utc_now
 from lms.db.session import session_scope
 from lms.demo import (
+    DemoOwnerSliceSelection,
     build_minimum_demo_smoke_summary,
     compute_live_demo_summary,
+    compute_owner_slice_demo_status,
     render_live_demo_summary,
     render_minimum_demo_smoke,
+    render_owner_slice_demo_status,
 )
 from lms.demo_seed import seed_minimum_demo
 from lms.export_import import ExportImportError, export_jsonl, export_to_path, import_jsonl
@@ -347,6 +350,34 @@ def main() -> None:
         default="system:demo-run",
         help="actor id recorded in audit events written by the seeder",
     )
+    demo_status_parser = demo_subparsers.add_parser(
+        "status",
+        help=(
+            "report read-only Minimum Demo evidence for an explicit owner "
+            "topic/source slice (issue #913); writes no rows"
+        ),
+    )
+    demo_status_parser.add_argument(
+        "--owner",
+        required=True,
+        help="username for the personal-learning owner whose slice is reported",
+    )
+    demo_status_parser.add_argument(
+        "--topic",
+        action="append",
+        dest="topic_ids",
+        required=True,
+        metavar="KNOWLEDGE_NODE_ID",
+        help="knowledge node id to include (repeat for multiple topics)",
+    )
+    demo_status_parser.add_argument(
+        "--source",
+        action="append",
+        dest="source_reference_ids",
+        required=True,
+        metavar="SOURCE_REFERENCE_ID",
+        help="source reference id to include (repeat for multiple sources)",
+    )
 
     # auth subcommands — bootstrap users for the deployed (AUTH_REQUIRED=true)
     # instance. See docs/architecture/auth.md.
@@ -651,6 +682,19 @@ def main() -> None:
                 # session_scope so the commit happens on a clean exit.
                 live_summary = compute_live_demo_summary(session)
             print(render_live_demo_summary(live_summary))
+            return
+        if args.demo_command == "status":
+            selection = DemoOwnerSliceSelection(
+                owner_username=args.owner,
+                topic_ids=tuple(args.topic_ids),
+                source_reference_ids=tuple(args.source_reference_ids),
+            )
+            try:
+                with session_scope() as session:
+                    status = compute_owner_slice_demo_status(session, selection)
+            except ValueError as exc:
+                raise SystemExit(f"demo status failed: {exc}") from exc
+            print(render_owner_slice_demo_status(status))
             return
         parser.error("demo requires a subcommand")
 

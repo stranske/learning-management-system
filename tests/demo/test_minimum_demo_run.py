@@ -37,12 +37,20 @@ import lms.prompts.models  # noqa: F401
 import lms.scheduling.models  # noqa: F401
 import lms.sources.models  # noqa: F401
 from lms.db.base import Base
-from lms.demo import compute_live_demo_summary, render_live_demo_summary
+from lms.demo import (
+    DemoOwnerSliceSelection,
+    compute_live_demo_summary,
+    compute_owner_slice_demo_status,
+    render_live_demo_summary,
+    render_owner_slice_demo_status,
+)
 from lms.demo_seed import (
     SEED_NOTE_COUNT,
     SEED_PROMPT_COUNT,
     SEED_REASON_CODES,
+    is_synthetic_demo_seed_source_reference,
     seed_minimum_demo,
+    seed_minimum_demo_status_fixture,
 )
 from lms.evidence.models import Attempt, EvidenceRecord
 from lms.llm.models import LLMSession
@@ -208,3 +216,75 @@ def test_demo_run_evidence_rows_each_have_a_knowledge_node(demo_session: Session
     assert len(rows) > 0
     for evidence_id, node_id in rows:
         assert node_id, f"evidence {evidence_id} missing knowledge_node_id"
+
+
+def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_owner_slice(
+    demo_session: Session,
+) -> None:
+    """Owner slice status counts durable links and ignores seed noise (issue #913)."""
+    fixture = seed_minimum_demo_status_fixture(demo_session)
+    demo_session.commit()
+
+    selection = DemoOwnerSliceSelection(
+        owner_username=fixture.owner_username,
+        topic_ids=(
+            *fixture.verified_topic_ids,
+            fixture.ambiguous_topic_id,
+        ),
+        source_reference_ids=(
+            *fixture.verified_source_reference_ids,
+            fixture.ambiguous_source_reference_id,
+        ),
+    )
+
+    status = compute_owner_slice_demo_status(demo_session, selection)
+    rendered = render_owner_slice_demo_status(status)
+
+    assert status.learner_id == fixture.learner_id
+    assert rendered.startswith("minimum demo status: ok")
+    assert "retention_protocol=manual" in rendered
+
+    by_key = {row.key: row for row in status.criteria}
+    notes = by_key["1_import_notes"]
+    prompts = by_key["2_retrieval_prompts"]
+    attempts = by_key["3_attempts_and_evidence"]
+    review = by_key["4_review_queue_and_inspect"]
+    coach = by_key["5_study_coach_sessions"]
+
+    assert notes.verified_count == 2
+    assert fixture.ambiguous_source_reference_id in notes.ambiguous_ids
+    assert notes.excluded_seed_count == 0
+
+    assert prompts.verified_count == 6
+    assert prompts.selected_count == 6
+    assert fixture.ambiguous_topic_id in prompts.ambiguous_ids
+
+    assert attempts.verified_count == 6
+    assert attempts.selected_count == 6
+
+    assert review.verified_count >= 2
+    assert coach.verified_count == 1
+    assert coach.selected_count == 2
+    assert len(coach.missing_ids) == 1
+
+    seed_source_count = demo_session.scalar(
+        select(func.count(SourceReference.id)).where(
+            SourceReference.stable_locator.startswith("docs/demo/topic-")
+        )
+    )
+    assert (seed_source_count or 0) >= SEED_NOTE_COUNT
+    assert notes.verified_count < (seed_source_count or 0)
+
+    other_attempt_count = demo_session.scalar(
+        select(func.count(Attempt.id)).where(Attempt.learner_id != fixture.learner_id)
+    )
+    total_attempt_count = demo_session.scalar(select(func.count(Attempt.id))) or 0
+    assert (other_attempt_count or 0) >= 1
+    assert attempts.verified_count < total_attempt_count
+
+    for source in demo_session.scalars(select(SourceReference)).all():
+        if is_synthetic_demo_seed_source_reference(source):
+            assert source.id not in notes.missing_ids
+
+    assert "criteria:" in rendered
+    assert f"owner={fixture.owner_username}" in rendered
