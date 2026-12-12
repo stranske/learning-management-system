@@ -437,11 +437,11 @@ def compute_owner_slice_demo_status(
     source_ambiguous: list[str] = []
     source_excluded_seed = 0
     for source_id in source_ids:
-        source = sources.get(source_id)
-        if source is None:
+        source_row = sources.get(source_id)
+        if source_row is None:
             continue
-        excluded_seed, ambiguous = source_attribution_flags(session, source_reference=source)
-        if excluded_seed or is_synthetic_demo_seed_source_reference(source):
+        excluded_seed, ambiguous = source_attribution_flags(session, source_reference=source_row)
+        if excluded_seed or is_synthetic_demo_seed_source_reference(source_row):
             source_excluded_seed += 1
             continue
         if ambiguous:

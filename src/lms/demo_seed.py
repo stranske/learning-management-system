@@ -393,7 +393,7 @@ def seed_minimum_demo_status_fixture(
         actor_id=actor_id,
         source_visibility="local-only",
     )
-    duplicate_locator_ref = create_source_reference(
+    create_source_reference(
         session,
         source_type="markdown-file",
         stable_locator=shared_locator,

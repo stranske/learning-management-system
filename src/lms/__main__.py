@@ -691,10 +691,10 @@ def main() -> None:
             )
             try:
                 with session_scope() as session:
-                    status = compute_owner_slice_demo_status(session, selection)
+                    owner_slice_status = compute_owner_slice_demo_status(session, selection)
             except ValueError as exc:
                 raise SystemExit(f"demo status failed: {exc}") from exc
-            print(render_owner_slice_demo_status(status))
+            print(render_owner_slice_demo_status(owner_slice_status))
             return
         parser.error("demo requires a subcommand")
 
