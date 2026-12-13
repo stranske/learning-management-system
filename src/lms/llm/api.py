@@ -262,6 +262,23 @@ class LLMTraceControlRead(BaseModel):
     external_export_allowed: bool
 
 
+_TRACE_CLASS_RANK: dict[str, int] = {
+    "ephemeral": 0,
+    "formative": 1,
+    "evidence-grade": 2,
+}
+
+
+def _effective_feedback_trace_class(
+    session_trace_class: str,
+    requested_trace_class: str,
+) -> str:
+    """Resolve feedback trace class without upgrading above the linked session."""
+    if _TRACE_CLASS_RANK[requested_trace_class] < _TRACE_CLASS_RANK[session_trace_class]:
+        return requested_trace_class
+    return session_trace_class
+
+
 def _retain_feedback_body(trace_class: str, body: str | None) -> str | None:
     """Apply Segment 9 defaults: only evidence-grade event facts retain verbatim body."""
     if trace_class == "evidence-grade":
@@ -560,8 +577,13 @@ def create_feedback_event_route(
             status_code=422,
             detail="Feedback event learner does not match the linked LLM session learner",
         )
+    effective_trace_class = (
+        _effective_feedback_trace_class(llm_session.trace_class, payload.trace_class)
+        if llm_session is not None
+        else payload.trace_class
+    )
     if skill is not None:
-        _validate_skill_consistency(skill, trace_class=payload.trace_class)
+        _validate_skill_consistency(skill, trace_class=effective_trace_class)
     event = LLMFeedbackEvent(
         llm_session_id=payload.llm_session_id,
         learner_id=payload.learner_id,
@@ -569,12 +591,12 @@ def create_feedback_event_route(
         feedback_record_id=payload.feedback_record_id,
         evidence_record_id=payload.evidence_record_id,
         event_type=payload.event_type,
-        trace_class=payload.trace_class,
+        trace_class=effective_trace_class,
         source_reference_ids=list(payload.source_reference_ids),
         unverified=payload.unverified,
         cost_metadata=dict(payload.cost_metadata),
         event_summary=payload.event_summary,
-        event_body=_retain_feedback_body(payload.trace_class, payload.event_body),
+        event_body=_retain_feedback_body(effective_trace_class, payload.event_body),
     )
     session.add(event)
     session.commit()
@@ -681,11 +703,22 @@ def create_llm_session_route(
         "provider_calls": 1,
         "cost_micro_usd": response.session.cost_micro_usd,
     }
+    effective_trace_class = response.session.trace_class
+    event_skill_id = (
+        payload.skill_id
+        if skill is None or effective_trace_class in skill.allowed_trace_classes
+        else None
+    )
+    feedback_body = (
+        response.redaction.text
+        if response.redaction is not None
+        else response.session.response_summary
+    )
     session.add(response.session)
     event = LLMFeedbackEvent(
         llm_session=response.session,
         learner_id=payload.learner_id,
-        skill_id=payload.skill_id,
+        skill_id=event_skill_id,
         feedback_record_id=payload.feedback_record_id,
         evidence_record_id=payload.evidence_record_id,
         event_type=(
@@ -697,7 +730,7 @@ def create_llm_session_route(
                 else "feedback-outcome"
             )
         ),
-        trace_class=decision.trace_class,
+        trace_class=effective_trace_class,
         source_reference_ids=list(decision.source_constraints),
         unverified=bool(flags),
         cost_metadata={
@@ -705,7 +738,7 @@ def create_llm_session_route(
             "mode": response.session.mode,
         },
         event_summary=decision.next_action,
-        event_body=None,
+        event_body=_retain_feedback_body(effective_trace_class, feedback_body),
     )
     session.add(event)
     session.commit()
