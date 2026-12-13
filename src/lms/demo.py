@@ -32,6 +32,7 @@ from lms.demo_seed import (
 )
 from lms.evidence.models import Attempt, EvidenceRecord
 from lms.graphs.models import KnowledgeNode
+from lms.learners.models import LearningGoal, learning_goal_nodes
 from lms.learners.repository import list_learners_for_user
 from lms.llm.models import LLMSession
 from lms.prompts.models import Prompt, prompt_source_references
@@ -394,6 +395,9 @@ def compute_owner_slice_demo_status(
     topic_ids = tuple(dict.fromkeys(selection.topic_ids))
     source_ids = tuple(dict.fromkeys(selection.source_reference_ids))
 
+    owned_topic_ids = _knowledge_node_ids_in_learner_goals(session, learner_id=learner_id)
+    owned_source_ids = _source_reference_ids_for_learner_goal_nodes(session, learner_id=learner_id)
+
     topics = {
         row.id: row
         for row in session.scalars(
@@ -401,6 +405,12 @@ def compute_owner_slice_demo_status(
         ).all()
     }
     missing_topics = tuple(topic_id for topic_id in topic_ids if topic_id not in topics)
+    not_owned_topics = tuple(
+        topic_id for topic_id in topic_ids if topic_id in topics and topic_id not in owned_topic_ids
+    )
+    owned_selected_topic_ids = tuple(
+        topic_id for topic_id in topic_ids if topic_id in topics and topic_id in owned_topic_ids
+    )
 
     sources = {
         row.id: row
@@ -409,18 +419,28 @@ def compute_owner_slice_demo_status(
         ).all()
     }
     missing_sources = tuple(source_id for source_id in source_ids if source_id not in sources)
+    not_owned_sources = tuple(
+        source_id
+        for source_id in source_ids
+        if source_id in sources and source_id not in owned_source_ids
+    )
+    owned_selected_source_ids = tuple(
+        source_id
+        for source_id in source_ids
+        if source_id in sources and source_id in owned_source_ids
+    )
 
     topic_verified: list[str] = []
     topic_ambiguous: list[str] = []
     topic_missing_link: list[str] = []
     excluded_seed_topics = 0
 
-    for topic_id in topic_ids:
+    for topic_id in owned_selected_topic_ids:
         node = topics.get(topic_id)
         if node is None:
             continue
         linked_source_id = node.source_reference_id
-        if linked_source_id is None or linked_source_id not in source_ids:
+        if linked_source_id is None or linked_source_id not in owned_selected_source_ids:
             topic_missing_link.append(topic_id)
             continue
         source = sources[linked_source_id]
@@ -436,7 +456,7 @@ def compute_owner_slice_demo_status(
     source_verified: list[str] = []
     source_ambiguous: list[str] = []
     source_excluded_seed = 0
-    for source_id in source_ids:
+    for source_id in owned_selected_source_ids:
         source_row = sources.get(source_id)
         if source_row is None:
             continue
@@ -448,22 +468,27 @@ def compute_owner_slice_demo_status(
             source_ambiguous.append(source_id)
             continue
         if any(
-            topics.get(topic_id) is not None
-            and topics[topic_id].source_reference_id == source_id
-            for topic_id in topic_ids
+            topics.get(topic_id) is not None and topics[topic_id].source_reference_id == source_id
+            for topic_id in owned_selected_topic_ids
         ):
             source_verified.append(source_id)
 
     verified_topic_set = frozenset(topic_verified)
 
-    prompt_rows = session.scalars(
-        select(Prompt)
-        .where(Prompt.target_node_id.in_(topic_ids))
-        .where(Prompt.status == "published")
-    ).all()
+    prompt_rows = list(
+        session.scalars(
+            select(Prompt)
+            .where(Prompt.target_node_id.in_(owned_selected_topic_ids))
+            .where(Prompt.status == "published")
+        ).all()
+    )
+    prompt_by_id = {prompt.id: prompt for prompt in prompt_rows}
     attributable_prompt_ids: list[str] = []
     for prompt in prompt_rows:
         if prompt.target_node_id not in verified_topic_set:
+            continue
+        topic_node = topics.get(prompt.target_node_id)
+        if topic_node is None or topic_node.source_reference_id is None:
             continue
         cited = [
             row[0]
@@ -473,10 +498,9 @@ def compute_owner_slice_demo_status(
                 )
             ).all()
         ]
-        if not cited:
+        if topic_node.source_reference_id not in cited:
             continue
-        if any(source_id in source_verified for source_id in cited):
-            attributable_prompt_ids.append(prompt.id)
+        attributable_prompt_ids.append(prompt.id)
 
     if attributable_prompt_ids:
         attempt_rows = list(
@@ -500,36 +524,51 @@ def compute_owner_slice_demo_status(
         )
     else:
         evidence_rows = []
+    attempt_prompt_by_attempt_id = {
+        attempt.id: prompt_by_id[attempt.prompt_id]
+        for attempt in attempt_rows
+        if attempt.prompt_id is not None and attempt.prompt_id in prompt_by_id
+    }
+    prompts_with_qualifying_evidence: set[str] = set()
     verbose_evidence_node_ids: set[str] = set()
     for record in evidence_rows:
-        if record.knowledge_node_id not in verified_topic_set:
+        attempt_id = record.attempt_id
+        if attempt_id is None:
+            continue
+        if attempt_id not in attempt_prompt_by_attempt_id:
+            continue
+        prompt = attempt_prompt_by_attempt_id[attempt_id]
+        if record.knowledge_node_id != prompt.target_node_id:
+            continue
+        if prompt.target_node_id not in verified_topic_set:
             continue
         if not _evidence_record_is_verbose(record):
             continue
+        prompts_with_qualifying_evidence.add(prompt.id)
         verbose_evidence_node_ids.add(record.knowledge_node_id)
+
+    verified_topics_without_published_prompt = tuple(
+        topic_id
+        for topic_id in sorted(verified_topic_set)
+        if not any(
+            prompt.target_node_id == topic_id
+            for prompt in prompt_rows
+            if prompt.status == "published"
+        )
+    )
 
     review_rows = session.scalars(
         select(ReviewQueueItem)
         .where(ReviewQueueItem.learner_id == learner_id)
-        .where(ReviewQueueItem.knowledge_node_id.in_(topic_ids))
+        .where(ReviewQueueItem.knowledge_node_id.in_(owned_selected_topic_ids))
     ).all()
     review_verified_nodes = {
-        row.knowledge_node_id
-        for row in review_rows
-        if row.knowledge_node_id in verified_topic_set
+        row.knowledge_node_id for row in review_rows if row.knowledge_node_id in verified_topic_set
     }
-
-    study_coach_count = _scalar_count(
-        session,
-        select(func.count(LLMSession.id))
-        .where(LLMSession.learner_id == learner_id)
-        .where(LLMSession.mode == "study-coach"),
-    )
-    study_coach_missing_topics = tuple(topic_verified[study_coach_count:])
 
     source_unattributed = tuple(
         source_id
-        for source_id in source_ids
+        for source_id in owned_selected_source_ids
         if source_id in sources
         and source_id not in source_verified
         and source_id not in source_ambiguous
@@ -541,7 +580,7 @@ def compute_owner_slice_demo_status(
             key=DEMO_OWNER_SLICE_CRITERIA[0],
             verified_count=len(source_verified),
             selected_count=len(source_ids),
-            missing_ids=missing_sources + source_unattributed,
+            missing_ids=missing_sources + not_owned_sources + source_unattributed,
             ambiguous_ids=tuple(source_ambiguous),
             excluded_seed_count=source_excluded_seed,
         ),
@@ -549,26 +588,23 @@ def compute_owner_slice_demo_status(
             key=DEMO_OWNER_SLICE_CRITERIA[1],
             verified_count=len(attributable_prompt_ids),
             selected_count=len(verified_topic_set) * 3,
-            missing_ids=missing_topics + tuple(topic_missing_link),
+            missing_ids=(
+                missing_topics
+                + not_owned_topics
+                + tuple(topic_missing_link)
+                + verified_topics_without_published_prompt
+            ),
             ambiguous_ids=tuple(topic_ambiguous),
             excluded_seed_count=excluded_seed_topics,
         ),
         DemoOwnerSliceCriterion(
             key=DEMO_OWNER_SLICE_CRITERIA[2],
-            verified_count=len(
-                [
-                    record
-                    for record in evidence_rows
-                    if record.knowledge_node_id in verified_topic_set
-                    and _evidence_record_is_verbose(record)
-                ]
-            ),
+            verified_count=len(prompts_with_qualifying_evidence),
             selected_count=len(attributable_prompt_ids),
             missing_ids=tuple(
                 prompt_id
                 for prompt_id in attributable_prompt_ids
-                if prompt_id
-                not in {attempt.prompt_id for attempt in attempt_rows}
+                if prompt_id not in prompts_with_qualifying_evidence
             ),
             ambiguous_ids=(),
             excluded_seed_count=0,
@@ -588,9 +624,9 @@ def compute_owner_slice_demo_status(
         ),
         DemoOwnerSliceCriterion(
             key=DEMO_OWNER_SLICE_CRITERIA[4],
-            verified_count=study_coach_count,
+            verified_count=0,
             selected_count=len(verified_topic_set),
-            missing_ids=study_coach_missing_topics,
+            missing_ids=tuple(sorted(verified_topic_set)),
             ambiguous_ids=(),
             excluded_seed_count=0,
         ),
@@ -624,7 +660,39 @@ def render_owner_slice_demo_status(status: DemoOwnerSliceStatus) -> str:
             f"missing={','.join(row.missing_ids) or '-'} "
             f"ambiguous={','.join(row.ambiguous_ids) or '-'}"
         )
+        if row.key == DEMO_OWNER_SLICE_CRITERIA[4]:
+            lines.append(
+                "- 5_study_coach_sessions_note: learner-scoped sessions are not "
+                "attributable to selected topics"
+            )
     return "\n".join(lines)
+
+
+def _knowledge_node_ids_in_learner_goals(session: Session, *, learner_id: str) -> frozenset[str]:
+    """Return knowledge node ids targeted by the learner's goals (owner slice)."""
+    rows = session.scalars(
+        select(learning_goal_nodes.c.knowledge_node_id)
+        .join(LearningGoal, LearningGoal.id == learning_goal_nodes.c.learning_goal_id)
+        .where(LearningGoal.learner_id == learner_id)
+    ).all()
+    return frozenset(rows)
+
+
+def _source_reference_ids_for_learner_goal_nodes(
+    session: Session,
+    *,
+    learner_id: str,
+) -> frozenset[str]:
+    """Return source ids linked from nodes in the learner's goals."""
+    node_ids = _knowledge_node_ids_in_learner_goals(session, learner_id=learner_id)
+    if not node_ids:
+        return frozenset()
+    rows = session.scalars(
+        select(KnowledgeNode.source_reference_id)
+        .where(KnowledgeNode.id.in_(node_ids))
+        .where(KnowledgeNode.source_reference_id.is_not(None))
+    ).all()
+    return frozenset(row for row in rows if row is not None)
 
 
 def _evidence_record_is_verbose(record: EvidenceRecord) -> bool:

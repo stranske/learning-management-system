@@ -39,6 +39,7 @@ from lms.evidence.repository import create_attempt
 from lms.graphs.repository import create_knowledge_node
 from lms.learners.repository import create_learner_for_user, create_learning_goal
 from lms.llm.models import LLMSession
+from lms.prompts.models import Prompt
 from lms.prompts.repository import create_prompt, publish_prompt
 from lms.scheduling.repository import create_review_queue_item
 from lms.sources.models import SourceReference
@@ -321,6 +322,7 @@ class MinimumDemoStatusFixtureResult:
     ambiguous_source_reference_id: str
     shared_locator: str
     other_owner_username: str
+    other_topic_id: str
 
 
 def seed_minimum_demo_status_fixture(
@@ -332,7 +334,7 @@ def seed_minimum_demo_status_fixture(
 
     Creates two attributable topics for ``demo-owner``, one topic tied to a
     reused stable locator (ambiguous attribution), a full prompt/attempt/evidence
-  chain for the verified topics only, synthetic ``seed_minimum_demo`` noise, and
+    chain for the verified topics only, synthetic ``seed_minimum_demo`` noise, and
     a second owner's learner row that must stay out of the selected slice.
     """
     from lms.auth.repository import create_local_user
@@ -447,7 +449,16 @@ def seed_minimum_demo_status_fixture(
             verified_prompt_ids.append(prompt.id)
     session.flush()
 
-    for prompt_id, node_id in zip(verified_prompt_ids, _cycle_nodes(verified_node_ids, 6), strict=True):
+    published_prompts = list(
+        session.scalars(select(Prompt).where(Prompt.id.in_(verified_prompt_ids))).all()
+    )
+    prompt_target_by_id = {prompt.id: prompt.target_node_id for prompt in published_prompts}
+    for index, prompt_id in enumerate(verified_prompt_ids):
+        target_node_id = prompt_target_by_id[prompt_id]
+        evidence_node_id = target_node_id
+        if index == 0 and len(verified_node_ids) > 1:
+            # Deliberate cross-topic evidence chain for the status regression.
+            evidence_node_id = verified_node_ids[1]
         create_attempt(
             session,
             learner_id=owner_learner.id,
@@ -461,7 +472,7 @@ def seed_minimum_demo_status_fixture(
             confidence_rating=4,
             elapsed_seconds=42,
             evidence={
-                "knowledge_node_id": node_id,
+                "knowledge_node_id": evidence_node_id,
                 "evidence_kind": "observed",
                 "correctness": True,
                 "normalized_score": 0.82,
@@ -573,6 +584,7 @@ def seed_minimum_demo_status_fixture(
         ambiguous_source_reference_id=ambiguous_ref.id,
         shared_locator=shared_locator,
         other_owner_username=other_owner.username,
+        other_topic_id=other_node.id,
     )
 
 
