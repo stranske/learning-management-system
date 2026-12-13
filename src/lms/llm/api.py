@@ -704,6 +704,11 @@ def create_llm_session_route(
         "cost_micro_usd": response.session.cost_micro_usd,
     }
     effective_trace_class = response.session.trace_class
+    event_skill_id = (
+        payload.skill_id
+        if skill is None or effective_trace_class in skill.allowed_trace_classes
+        else None
+    )
     feedback_body = (
         response.redaction.text
         if response.redaction is not None
@@ -713,7 +718,7 @@ def create_llm_session_route(
     event = LLMFeedbackEvent(
         llm_session=response.session,
         learner_id=payload.learner_id,
-        skill_id=payload.skill_id,
+        skill_id=event_skill_id,
         feedback_record_id=payload.feedback_record_id,
         evidence_record_id=payload.evidence_record_id,
         event_type=(

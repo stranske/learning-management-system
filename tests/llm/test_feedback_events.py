@@ -381,6 +381,89 @@ def test_formative_demotion_and_control_keep_session_and_event_aligned(
     assert normal_event.event_body is None
 
 
+def test_demoted_session_clears_formative_only_skill_on_automatic_feedback(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-completion demotion drops a skill link that does not allow ephemeral traces."""
+    client, session_factory = api_client
+    mostly_pii_text = "alice@x.com bob@y.com carol@z.com dave@q.com"
+
+    def _responder(_model: str, _prompt: str) -> str:
+        return mostly_pii_text
+
+    skill_response = client.post(
+        "/llm/interaction-skills",
+        json={
+            "name": "formative-only-coach",
+            "mode": "study-coach",
+            "policy_version": "study-coach-policy-v1",
+            "description": "Formative traces only.",
+            "allowed_trace_classes": ["formative"],
+        },
+    )
+    assert skill_response.status_code == 201
+    formative_only_skill_id = skill_response.json()["id"]
+
+    compatible_skill_response = client.post(
+        "/llm/interaction-skills",
+        json={
+            "name": "formative-ephemeral-coach",
+            "mode": "study-coach",
+            "policy_version": "study-coach-policy-v1",
+            "description": "Formative and ephemeral traces.",
+            "allowed_trace_classes": ["formative", "ephemeral"],
+        },
+    )
+    assert compatible_skill_response.status_code == 201
+    compatible_skill_id = compatible_skill_response.json()["id"]
+
+    local_client = _local_llm_client(_responder)
+    monkeypatch.setattr(llm_api, "_default_client", lambda: local_client)
+
+    demoted = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": "learner-1",
+            "mode": "study-coach",
+            "user_message": "DEMOTE_WITH_SKILL",
+            "skill_id": formative_only_skill_id,
+        },
+    )
+    assert demoted.status_code == 200
+    demoted_body = demoted.json()
+    assert demoted_body["trace_class"] == "ephemeral"
+
+    with session_factory() as db:
+        demoted_session = db.get(LLMSession, demoted_body["session_id"])
+        demoted_event = db.get(LLMFeedbackEvent, demoted_body["feedback_event_id"])
+
+    assert demoted_session is not None and demoted_event is not None
+    assert demoted_session.trace_class == "ephemeral"
+    assert demoted_event.trace_class == "ephemeral"
+    assert demoted_event.event_body is None
+    assert demoted_event.skill_id is None
+
+    retained = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": "learner-1",
+            "mode": "study-coach",
+            "user_message": "DEMOTE_COMPATIBLE_SKILL",
+            "skill_id": compatible_skill_id,
+        },
+    )
+    assert retained.status_code == 200
+    retained_body = retained.json()
+    assert retained_body["trace_class"] == "ephemeral"
+
+    with session_factory() as db:
+        retained_event = db.get(LLMFeedbackEvent, retained_body["feedback_event_id"])
+
+    assert retained_event is not None
+    assert retained_event.skill_id == compatible_skill_id
+
+
 def test_manual_feedback_event_cannot_upgrade_demoted_session_trace_class(
     api_client: tuple[TestClient, sessionmaker[Session]],
 ) -> None:
@@ -392,6 +475,59 @@ def test_manual_feedback_event_cannot_upgrade_demoted_session_trace_class(
         db.commit()
         demoted_session_id = demoted_session.id
         evidence_session_id = evidence_session.id
+
+    ephemeral_skill = client.post(
+        "/llm/interaction-skills",
+        json={
+            "name": "ephemeral-only-manual",
+            "mode": "study-coach",
+            "policy_version": "study-coach-policy-v1",
+            "description": "Ephemeral traces only.",
+            "allowed_trace_classes": ["ephemeral"],
+        },
+    )
+    assert ephemeral_skill.status_code == 201
+    ephemeral_skill_id = ephemeral_skill.json()["id"]
+
+    evidence_only_skill = client.post(
+        "/llm/interaction-skills",
+        json={
+            "name": "evidence-only-manual",
+            "mode": "study-coach",
+            "policy_version": "study-coach-policy-v1",
+            "description": "Evidence-grade traces only.",
+            "allowed_trace_classes": ["evidence-grade"],
+        },
+    )
+    assert evidence_only_skill.status_code == 201
+    evidence_only_skill_id = evidence_only_skill.json()["id"]
+
+    ephemeral_skill_accepted = client.post(
+        "/llm/feedback-events",
+        json={
+            "llm_session_id": demoted_session_id,
+            "learner_id": "learner-1",
+            "skill_id": ephemeral_skill_id,
+            "event_type": "manual-review",
+            "trace_class": "evidence-grade",
+            "event_summary": "uses effective ephemeral class for skill check",
+        },
+    )
+    assert ephemeral_skill_accepted.status_code == 201
+    assert ephemeral_skill_accepted.json()["trace_class"] == "ephemeral"
+
+    evidence_only_rejected = client.post(
+        "/llm/feedback-events",
+        json={
+            "llm_session_id": demoted_session_id,
+            "learner_id": "learner-1",
+            "skill_id": evidence_only_skill_id,
+            "event_type": "manual-review",
+            "trace_class": "evidence-grade",
+            "event_summary": "payload class must not bypass session demotion",
+        },
+    )
+    assert evidence_only_rejected.status_code == 422
 
     demoted_event_response = client.post(
         "/llm/feedback-events",
