@@ -617,7 +617,7 @@ def compute_owner_slice_demo_status(
             selected_count=len(verified_topic_set),
             missing_ids=tuple(
                 topic_id
-                for topic_id in verified_topic_set
+                for topic_id in topic_verified
                 if topic_id not in review_verified_nodes
                 and topic_id not in verbose_evidence_node_ids
             ),
