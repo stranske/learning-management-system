@@ -24,9 +24,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
 # Register all model modules so Base.metadata.create_all picks them up.
+import lms.__main__ as lms_main
 import lms.audit.models  # noqa: F401
 import lms.cases.models  # noqa: F401
 import lms.competencies.models  # noqa: F401
+import lms.db.session as lms_db_session
 import lms.evidence.models  # noqa: F401
 import lms.feedback.models  # noqa: F401
 import lms.graphs.models  # noqa: F401
@@ -42,7 +44,6 @@ from lms.demo import (
     compute_live_demo_summary,
     compute_owner_slice_demo_status,
     render_live_demo_summary,
-    render_owner_slice_demo_status,
 )
 from lms.demo_seed import (
     SEED_NOTE_COUNT,
@@ -220,45 +221,35 @@ def test_demo_run_evidence_rows_each_have_a_knowledge_node(demo_session: Session
 
 def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_owner_slice(
     demo_session: Session,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Owner slice status counts durable links and ignores seed noise (issue #913)."""
     fixture = seed_minimum_demo_status_fixture(demo_session)
     demo_session.commit()
 
-    row_counts_before = {
-        Attempt: demo_session.scalar(select(func.count(Attempt.id))) or 0,
-        EvidenceRecord: demo_session.scalar(select(func.count(EvidenceRecord.id))) or 0,
-        Prompt: demo_session.scalar(select(func.count(Prompt.id))) or 0,
-        ReviewQueueItem: demo_session.scalar(select(func.count(ReviewQueueItem.id))) or 0,
-    }
-
+    missing_topic_id = "missing-owner-slice-topic"
+    distinct_topic_ids = (
+        *fixture.verified_topic_ids,
+        fixture.ambiguous_topic_id,
+        missing_topic_id,
+        fixture.other_topic_id,
+        fixture.unlinked_topic_id,
+        fixture.seed_topic_id,
+    )
     selection = DemoOwnerSliceSelection(
         owner_username=fixture.owner_username,
-        topic_ids=(
-            *fixture.verified_topic_ids,
-            fixture.ambiguous_topic_id,
-            fixture.other_topic_id,
-        ),
+        topic_ids=(*distinct_topic_ids, fixture.ambiguous_topic_id),
         source_reference_ids=(
             *fixture.verified_source_reference_ids,
             fixture.ambiguous_source_reference_id,
+            fixture.other_source_reference_id,
+            fixture.seed_source_reference_id,
         ),
     )
 
     status = compute_owner_slice_demo_status(demo_session, selection)
-    rendered = render_owner_slice_demo_status(status)
-
-    row_counts_after = {
-        Attempt: demo_session.scalar(select(func.count(Attempt.id))) or 0,
-        EvidenceRecord: demo_session.scalar(select(func.count(EvidenceRecord.id))) or 0,
-        Prompt: demo_session.scalar(select(func.count(Prompt.id))) or 0,
-        ReviewQueueItem: demo_session.scalar(select(func.count(ReviewQueueItem.id))) or 0,
-    }
-    assert row_counts_after == row_counts_before
-
     assert status.learner_id == fixture.learner_id
-    assert rendered.startswith("minimum demo status: ok")
-    assert "retention_protocol=manual" in rendered
 
     by_key = {row.key: row for row in status.criteria}
     notes = by_key["1_import_notes"]
@@ -267,27 +258,33 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     review = by_key["4_review_queue_and_inspect"]
     coach = by_key["5_study_coach_sessions"]
 
-    assert notes.verified_count == 2
-    assert notes.selected_count == 3
-    assert fixture.ambiguous_source_reference_id in notes.ambiguous_ids
-    assert notes.excluded_seed_count == 0
+    assert notes.verified_count == 3
+    assert notes.selected_count == 6
+    assert notes.ambiguous_ids == (fixture.ambiguous_source_reference_id,)
+    # The selected foreign source is the only not_owned_sources entry.
+    assert notes.missing_ids == (fixture.other_source_reference_id,)
+    assert notes.excluded_seed_count == 1
 
     assert prompts.verified_count == 6
-    assert prompts.selected_count == 6
-    assert fixture.ambiguous_topic_id in prompts.ambiguous_ids
-    assert fixture.other_topic_id in prompts.missing_ids
+    assert prompts.selected_count == 9
+    assert prompts.ambiguous_ids == (fixture.ambiguous_topic_id,)
+    assert prompts.excluded_seed_count == 1
+    assert prompts.missing_ids == (
+        missing_topic_id,
+        fixture.other_topic_id,
+        fixture.unlinked_topic_id,
+        fixture.promptless_topic_id,
+    )
 
     assert attempts.verified_count == 5
     assert attempts.selected_count == 6
-    assert len(attempts.missing_ids) == 1
+    assert attempts.missing_ids == (fixture.cross_topic_prompt_id,)
 
     assert review.verified_count == 2
-    assert review.selected_count == 2
+    assert review.selected_count == 3
     assert coach.verified_count == 0
-    assert coach.selected_count == 2
-    assert coach.missing_ids == fixture.verified_topic_ids
-    assert "5_study_coach_sessions_note" in rendered
-    assert "not attributable to selected topics" in rendered
+    assert coach.selected_count == len(distinct_topic_ids)
+    assert coach.missing_ids == distinct_topic_ids
 
     seed_source_count = demo_session.scalar(
         select(func.count(SourceReference.id)).where(
@@ -308,5 +305,38 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
         if is_synthetic_demo_seed_source_reference(source):
             assert source.id not in notes.missing_ids
 
-    assert "criteria:" in rendered
+    bind = demo_session.get_bind()
+    demo_session.rollback()
+
+    def persisted_row_counts() -> dict[str, int]:
+        with Session(bind) as session:
+            return {
+                table.name: session.scalar(select(func.count()).select_from(table)) or 0
+                for table in Base.metadata.tables.values()
+            }
+
+    row_counts_before = persisted_row_counts()
+    monkeypatch.setattr(lms_db_session, "get_engine", lambda: bind)
+    argv = ["lms", "demo", "status", "--owner", fixture.owner_username]
+    for topic_id in selection.topic_ids:
+        argv.extend(("--topic", topic_id))
+    for source_id in selection.source_reference_ids:
+        argv.extend(("--source", source_id))
+    monkeypatch.setattr("sys.argv", argv)
+    lms_main.main()
+    rendered = capsys.readouterr().out
+
+    assert persisted_row_counts() == row_counts_before
+    assert rendered.startswith("minimum demo status: ok")
     assert f"owner={fixture.owner_username}" in rendered
+    assert "manual_viewing=owner checks review queue reason codes and Inspect mastery" in rendered
+    assert "retention_protocol=manual" in rendered
+    assert "docs/handoff/demo-retention-protocol.md" in rendered
+    assert (
+        f"- 5_study_coach_sessions: verified=0/{len(distinct_topic_ids)} "
+        f"excluded_seed=0 missing={','.join(distinct_topic_ids)} ambiguous=-"
+    ) in rendered.splitlines()
+    assert (
+        "- 5_study_coach_sessions_note: learner-scoped sessions are not "
+        "attributable to selected topics"
+    ) in rendered.splitlines()

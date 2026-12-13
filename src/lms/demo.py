@@ -625,8 +625,8 @@ def compute_owner_slice_demo_status(
         DemoOwnerSliceCriterion(
             key=DEMO_OWNER_SLICE_CRITERIA[4],
             verified_count=0,
-            selected_count=len(verified_topic_set),
-            missing_ids=tuple(sorted(verified_topic_set)),
+            selected_count=len(topic_ids),
+            missing_ids=topic_ids,
             ambiguous_ids=(),
             excluded_seed_count=0,
         ),
@@ -650,6 +650,7 @@ def render_owner_slice_demo_status(status: DemoOwnerSliceStatus) -> str:
         f"learner_id={status.learner_id}",
         f"topics_selected={len(status.selected_topic_ids)}",
         f"sources_selected={len(status.selected_source_reference_ids)}",
+        "manual_viewing=owner checks review queue reason codes and Inspect mastery",
         f"retention_protocol={status.retention_protocol}",
         "criteria:",
     ]

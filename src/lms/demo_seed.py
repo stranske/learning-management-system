@@ -317,12 +317,18 @@ class MinimumDemoStatusFixtureResult:
     owner_username: str
     learner_id: str
     verified_topic_ids: tuple[str, ...]
+    promptless_topic_id: str
     ambiguous_topic_id: str
+    unlinked_topic_id: str
     verified_source_reference_ids: tuple[str, ...]
     ambiguous_source_reference_id: str
+    cross_topic_prompt_id: str
+    seed_topic_id: str
+    seed_source_reference_id: str
     shared_locator: str
     other_owner_username: str
     other_topic_id: str
+    other_source_reference_id: str
 
 
 def seed_minimum_demo_status_fixture(
@@ -332,10 +338,10 @@ def seed_minimum_demo_status_fixture(
 ) -> MinimumDemoStatusFixtureResult:
     """Seed owner-slice records plus seed noise for ``lms demo status`` tests.
 
-    Creates two attributable topics for ``demo-owner``, one topic tied to a
-    reused stable locator (ambiguous attribution), a full prompt/attempt/evidence
-    chain for the verified topics only, synthetic ``seed_minimum_demo`` noise, and
-    a second owner's learner row that must stay out of the selected slice.
+    Creates three attributable topics for ``demo-owner`` with prompts and attempts
+    for two of them, a topic tied to a reused stable locator, and an unlinked topic.
+    The owner also targets a synthetic topic seeded under a custom actor so the
+    seed exclusion is exercised even when the owner selects it.
     """
     from lms.auth.repository import create_local_user
 
@@ -365,7 +371,7 @@ def seed_minimum_demo_status_fixture(
 
     verified_source_ids: list[str] = []
     verified_node_ids: list[str] = []
-    for index in (1, 2):
+    for index in (1, 2, 3):
         ref = create_source_reference(
             session,
             source_type="markdown-file",
@@ -412,22 +418,32 @@ def seed_minimum_demo_status_fixture(
         actor_id=actor_id,
         source_reference_id=ambiguous_ref.id,
     )
-    session.flush()
+    unlinked_node = create_knowledge_node(
+        session,
+        title="Owner topic without a source link",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=actor_id,
+    )
+    seed = seed_minimum_demo(session, actor_id=actor_id)
+    seed_topic_id = seed.node_ids[0]
 
     goal = create_learning_goal(
         session,
         learner_id=owner_learner.id,
         title="Owner slice retention goal",
         knowledge_type="conceptual",
-        target_node_ids=[*verified_node_ids, ambiguous_node.id],
+        target_node_ids=[*verified_node_ids, ambiguous_node.id, unlinked_node.id, seed_topic_id],
         ownership_scope="personal",
     )
     session.flush()
 
+    *prompted_topic_ids, promptless_topic_id = verified_node_ids
     verified_prompt_ids: list[str] = []
     for node_id, source_id, label in zip(
-        verified_node_ids,
-        verified_source_ids,
+        prompted_topic_ids,
+        verified_source_ids[: len(prompted_topic_ids)],
         ("01", "02"),
         strict=True,
     ):
@@ -453,10 +469,11 @@ def seed_minimum_demo_status_fixture(
         session.scalars(select(Prompt).where(Prompt.id.in_(verified_prompt_ids))).all()
     )
     prompt_target_by_id = {prompt.id: prompt.target_node_id for prompt in published_prompts}
-    for index, prompt_id in enumerate(verified_prompt_ids):
+    cross_topic_prompt_id = verified_prompt_ids[0]
+    for prompt_id in verified_prompt_ids:
         target_node_id = prompt_target_by_id[prompt_id]
         evidence_node_id = target_node_id
-        if index == 0 and len(verified_node_ids) > 1:
+        if prompt_id == cross_topic_prompt_id:
             # Deliberate cross-topic evidence chain for the status regression.
             evidence_node_id = verified_node_ids[1]
         create_attempt(
@@ -483,7 +500,7 @@ def seed_minimum_demo_status_fixture(
     session.flush()
 
     for index, (node_id, reason_code) in enumerate(
-        zip(verified_node_ids, SEED_REASON_CODES[:2], strict=True)
+        zip(prompted_topic_ids, SEED_REASON_CODES[:2], strict=True)
     ):
         create_review_queue_item(
             session,
@@ -514,9 +531,6 @@ def seed_minimum_demo_status_fixture(
     )
     session.add(owner_session)
     session.flush()
-
-    # Noise: full synthetic demo seed (must not inflate the owner slice).
-    seed_minimum_demo(session, actor_id=DEMO_SEED_DEFAULT_ACTOR_ID)
 
     other_ref = create_source_reference(
         session,
@@ -579,12 +593,18 @@ def seed_minimum_demo_status_fixture(
         owner_username=owner.username,
         learner_id=owner_learner.id,
         verified_topic_ids=tuple(verified_node_ids),
+        promptless_topic_id=promptless_topic_id,
         ambiguous_topic_id=ambiguous_node.id,
+        unlinked_topic_id=unlinked_node.id,
         verified_source_reference_ids=tuple(verified_source_ids),
         ambiguous_source_reference_id=ambiguous_ref.id,
+        cross_topic_prompt_id=cross_topic_prompt_id,
+        seed_topic_id=seed_topic_id,
+        seed_source_reference_id=seed.source_reference_ids[0],
         shared_locator=shared_locator,
         other_owner_username=other_owner.username,
         other_topic_id=other_node.id,
+        other_source_reference_id=other_ref.id,
     )
 
 
