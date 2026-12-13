@@ -225,11 +225,19 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     fixture = seed_minimum_demo_status_fixture(demo_session)
     demo_session.commit()
 
+    row_counts_before = {
+        Attempt: demo_session.scalar(select(func.count(Attempt.id))) or 0,
+        EvidenceRecord: demo_session.scalar(select(func.count(EvidenceRecord.id))) or 0,
+        Prompt: demo_session.scalar(select(func.count(Prompt.id))) or 0,
+        ReviewQueueItem: demo_session.scalar(select(func.count(ReviewQueueItem.id))) or 0,
+    }
+
     selection = DemoOwnerSliceSelection(
         owner_username=fixture.owner_username,
         topic_ids=(
             *fixture.verified_topic_ids,
             fixture.ambiguous_topic_id,
+            fixture.other_topic_id,
         ),
         source_reference_ids=(
             *fixture.verified_source_reference_ids,
@@ -239,6 +247,14 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
 
     status = compute_owner_slice_demo_status(demo_session, selection)
     rendered = render_owner_slice_demo_status(status)
+
+    row_counts_after = {
+        Attempt: demo_session.scalar(select(func.count(Attempt.id))) or 0,
+        EvidenceRecord: demo_session.scalar(select(func.count(EvidenceRecord.id))) or 0,
+        Prompt: demo_session.scalar(select(func.count(Prompt.id))) or 0,
+        ReviewQueueItem: demo_session.scalar(select(func.count(ReviewQueueItem.id))) or 0,
+    }
+    assert row_counts_after == row_counts_before
 
     assert status.learner_id == fixture.learner_id
     assert rendered.startswith("minimum demo status: ok")
@@ -252,20 +268,26 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     coach = by_key["5_study_coach_sessions"]
 
     assert notes.verified_count == 2
+    assert notes.selected_count == 3
     assert fixture.ambiguous_source_reference_id in notes.ambiguous_ids
     assert notes.excluded_seed_count == 0
 
     assert prompts.verified_count == 6
     assert prompts.selected_count == 6
     assert fixture.ambiguous_topic_id in prompts.ambiguous_ids
+    assert fixture.other_topic_id in prompts.missing_ids
 
-    assert attempts.verified_count == 6
+    assert attempts.verified_count == 5
     assert attempts.selected_count == 6
+    assert len(attempts.missing_ids) == 1
 
-    assert review.verified_count >= 2
-    assert coach.verified_count == 1
+    assert review.verified_count == 2
+    assert review.selected_count == 2
+    assert coach.verified_count == 0
     assert coach.selected_count == 2
-    assert len(coach.missing_ids) == 1
+    assert coach.missing_ids == fixture.verified_topic_ids
+    assert "5_study_coach_sessions_note" in rendered
+    assert "not attributable to selected topics" in rendered
 
     seed_source_count = demo_session.scalar(
         select(func.count(SourceReference.id)).where(
