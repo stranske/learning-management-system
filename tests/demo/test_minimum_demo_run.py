@@ -298,6 +298,11 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     reversed_status = compute_owner_slice_demo_status(
         demo_session, replace(selection, topic_ids=reversed_topic_ids)
     )
+    review_forward = status.criteria[3]
+    review_reversed = reversed_status.criteria[3]
+    assert set(review_forward.missing_ids) == set(review_reversed.missing_ids)
+    if review_forward.missing_ids:
+        assert review_reversed.missing_ids == tuple(reversed(review_forward.missing_ids))
     assert reversed_status.criteria[4].missing_ids == reversed_topic_ids
     assert "5_study_coach_sessions_note" in rendered
     assert "not attributable to selected topics" in rendered
