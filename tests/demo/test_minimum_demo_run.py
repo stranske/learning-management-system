@@ -226,8 +226,10 @@ def test_demo_run_evidence_rows_each_have_a_knowledge_node(demo_session: Session
         assert node_id, f"evidence {evidence_id} missing knowledge_node_id"
 
 
+@pytest.mark.parametrize("descending", [True, False], ids=["descending", "ascending"])
 def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_owner_slice(
     demo_session: Session,
+    descending: bool,
 ) -> None:
     """Owner slice status counts durable links and ignores seed noise (issue #913)."""
     fixture = seed_minimum_demo_status_fixture(demo_session)
@@ -240,10 +242,12 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
         ReviewQueueItem: demo_session.scalar(select(func.count(ReviewQueueItem.id))) or 0,
     }
 
+    # Exercise both selection orders with randomly generated topic IDs.
+    selected_verified_topic_ids = tuple(sorted(fixture.verified_topic_ids, reverse=descending))
     selection = DemoOwnerSliceSelection(
         owner_username=fixture.owner_username,
         topic_ids=(
-            *fixture.verified_topic_ids,
+            *selected_verified_topic_ids,
             fixture.ambiguous_topic_id,
             fixture.other_topic_id,
         ),
@@ -293,12 +297,7 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     assert review.selected_count == 2
     assert coach.verified_count == 0
     assert coach.selected_count == 2
-    assert coach.missing_ids == fixture.verified_topic_ids
-    reversed_topic_ids = tuple(reversed(fixture.verified_topic_ids))
-    reversed_status = compute_owner_slice_demo_status(
-        demo_session, replace(selection, topic_ids=reversed_topic_ids)
-    )
-    assert reversed_status.criteria[4].missing_ids == reversed_topic_ids
+    assert coach.missing_ids == selected_verified_topic_ids
     assert "5_study_coach_sessions_note" in rendered
     assert "not attributable to selected topics" in rendered
 
@@ -357,7 +356,10 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
         )
     demo_session.flush()
 
-    for topic_ids in (fixture.verified_topic_ids, reversed_topic_ids):
+    for topic_ids in (
+        selected_verified_topic_ids,
+        tuple(reversed(selected_verified_topic_ids)),
+    ):
         missing_review = compute_owner_slice_demo_status(
             demo_session, replace(selection, topic_ids=topic_ids)
         ).criteria[3]
