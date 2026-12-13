@@ -21,7 +21,7 @@ from collections.abc import Generator
 from dataclasses import replace
 
 import pytest
-from sqlalchemy import create_engine, func, select
+from sqlalchemy import create_engine, delete, func, select
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -298,11 +298,6 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     reversed_status = compute_owner_slice_demo_status(
         demo_session, replace(selection, topic_ids=reversed_topic_ids)
     )
-    review_forward = status.criteria[3]
-    review_reversed = reversed_status.criteria[3]
-    assert set(review_forward.missing_ids) == set(review_reversed.missing_ids)
-    if review_forward.missing_ids:
-        assert review_reversed.missing_ids == tuple(reversed(review_forward.missing_ids))
     assert reversed_status.criteria[4].missing_ids == reversed_topic_ids
     assert "5_study_coach_sessions_note" in rendered
     assert "not attributable to selected topics" in rendered
@@ -352,6 +347,23 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     )
     demo_session.commit()
     assert compute_owner_slice_demo_status(demo_session, selection).criteria[2] == attempts
+
+    for model in (ReviewQueueItem, EvidenceRecord):
+        demo_session.execute(
+            delete(model).where(
+                model.learner_id == fixture.learner_id,
+                model.knowledge_node_id.in_(fixture.verified_topic_ids),
+            )
+        )
+    demo_session.flush()
+
+    for topic_ids in (fixture.verified_topic_ids, reversed_topic_ids):
+        missing_review = compute_owner_slice_demo_status(
+            demo_session, replace(selection, topic_ids=topic_ids)
+        ).criteria[3]
+        assert missing_review.selected_count == 2
+        assert missing_review.verified_count == 0
+        assert missing_review.missing_ids == topic_ids
 
 
 def test_demo_status_study_coach_missing_ids_follow_topic_selection_order(
