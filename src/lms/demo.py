@@ -383,8 +383,8 @@ def compute_owner_slice_demo_status(
 ) -> DemoOwnerSliceStatus:
     """Aggregate verifiable evidence for criteria 1–5 without writing rows.
 
-    Topic-scoped ``missing_ids`` tuples preserve ``topic_verified`` selection order
-    (among attributable topics), not lexicographic UUID order.
+    Missing published-prompt and review topic IDs follow attributable-topic
+    selection order. The study-coach row accounts for every distinct selected topic.
     """
     user = get_user_by_username(session, selection.owner_username)
     if user is None:
@@ -631,8 +631,8 @@ def compute_owner_slice_demo_status(
         DemoOwnerSliceCriterion(
             key=DEMO_OWNER_SLICE_CRITERIA[4],
             verified_count=0,
-            selected_count=len(verified_topic_set),
-            missing_ids=tuple(topic_verified),
+            selected_count=len(topic_ids),
+            missing_ids=topic_ids,
             ambiguous_ids=(),
             excluded_seed_count=0,
         ),
@@ -656,6 +656,7 @@ def render_owner_slice_demo_status(status: DemoOwnerSliceStatus) -> str:
         f"learner_id={status.learner_id}",
         f"topics_selected={len(status.selected_topic_ids)}",
         f"sources_selected={len(status.selected_source_reference_ids)}",
+        "manual_viewing=owner checks review queue reason codes and Inspect mastery",
         f"retention_protocol={status.retention_protocol}",
         "criteria:",
     ]
