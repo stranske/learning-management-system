@@ -232,10 +232,13 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
         ReviewQueueItem: demo_session.scalar(select(func.count(ReviewQueueItem.id))) or 0,
     }
 
+    # Select verified topics in reverse ID order so the test distinguishes input
+    # order from the order in the report, regardless of the generated UUIDs.
+    sorted_verified_topic_ids = tuple(sorted(fixture.verified_topic_ids))
     selection = DemoOwnerSliceSelection(
         owner_username=fixture.owner_username,
         topic_ids=(
-            *fixture.verified_topic_ids,
+            *reversed(sorted_verified_topic_ids),
             fixture.ambiguous_topic_id,
             fixture.other_topic_id,
         ),
@@ -285,7 +288,7 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     assert review.selected_count == 2
     assert coach.verified_count == 0
     assert coach.selected_count == 2
-    assert coach.missing_ids == fixture.verified_topic_ids
+    assert coach.missing_ids == sorted_verified_topic_ids
     assert "5_study_coach_sessions_note" in rendered
     assert "not attributable to selected topics" in rendered
 
