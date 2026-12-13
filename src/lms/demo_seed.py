@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from lms.auth.repository import LOCAL_DEV_USERNAME, get_or_create_local_dev_user
@@ -41,6 +41,7 @@ from lms.learners.repository import create_learner_for_user, create_learning_goa
 from lms.llm.models import LLMSession
 from lms.prompts.repository import create_prompt, publish_prompt
 from lms.scheduling.repository import create_review_queue_item
+from lms.sources.models import SourceReference
 from lms.sources.repository import create_source_reference
 
 # Cognitive actions covered, three per note → 30 prompts across 10 notes.
@@ -64,6 +65,12 @@ SEED_REASON_CODES: tuple[str, ...] = (
 SEED_NOTE_COUNT: int = 10
 SEED_PROMPTS_PER_NOTE: int = len(SEED_COGNITIVE_ACTIONS)
 SEED_PROMPT_COUNT: int = SEED_NOTE_COUNT * SEED_PROMPTS_PER_NOTE
+
+# Markers for ``lms demo status`` to exclude synthetic ``demo run`` rows from
+# verifiable owner-slice coverage (issue #913).
+DEMO_SEED_STABLE_LOCATOR_PREFIX: str = "docs/demo/topic-"
+DEMO_SEED_DEFAULT_ACTOR_ID: str = "system:demo-run"
+DEMO_SEED_REVIEW_SOURCE: str = "demo-seed"
 
 
 @dataclass(frozen=True)
@@ -275,6 +282,300 @@ def seed_minimum_demo(session: Session, *, actor_id: str = "system:demo-run") ->
     )
 
 
+def is_synthetic_demo_seed_source_reference(source: SourceReference) -> bool:
+    """Return True when a source row came from :func:`seed_minimum_demo`."""
+    locator = source.stable_locator or ""
+    return locator.startswith(DEMO_SEED_STABLE_LOCATOR_PREFIX)
+
+
+def ambiguous_stable_locators(session: Session) -> frozenset[str]:
+    """Return locators shared by more than one ``SourceReference`` row."""
+    rows = session.execute(
+        select(SourceReference.stable_locator, func.count(SourceReference.id))
+        .group_by(SourceReference.stable_locator)
+        .having(func.count(SourceReference.id) > 1)
+    ).all()
+    return frozenset(row[0] for row in rows if row[0])
+
+
+def source_attribution_flags(
+    session: Session,
+    *,
+    source_reference: SourceReference,
+) -> tuple[bool, bool]:
+    """Return ``(excluded_seed, ambiguous_locator)`` for status reporting."""
+    excluded = is_synthetic_demo_seed_source_reference(source_reference)
+    ambiguous = source_reference.stable_locator in ambiguous_stable_locators(session)
+    return excluded, ambiguous
+
+
+@dataclass(frozen=True)
+class MinimumDemoStatusFixtureResult:
+    """Identifiers for the owner-slice status regression fixture (issue #913)."""
+
+    owner_username: str
+    learner_id: str
+    verified_topic_ids: tuple[str, ...]
+    ambiguous_topic_id: str
+    verified_source_reference_ids: tuple[str, ...]
+    ambiguous_source_reference_id: str
+    shared_locator: str
+    other_owner_username: str
+
+
+def seed_minimum_demo_status_fixture(
+    session: Session,
+    *,
+    actor_id: str = "system:owner-slice-fixture",
+) -> MinimumDemoStatusFixtureResult:
+    """Seed owner-slice records plus seed noise for ``lms demo status`` tests.
+
+    Creates two attributable topics for ``demo-owner``, one topic tied to a
+    reused stable locator (ambiguous attribution), a full prompt/attempt/evidence
+  chain for the verified topics only, synthetic ``seed_minimum_demo`` noise, and
+    a second owner's learner row that must stay out of the selected slice.
+    """
+    from lms.auth.repository import create_local_user
+
+    owner = create_local_user(
+        session,
+        username="demo-owner",
+        display_name="Minimum Demo Owner",
+        email="demo-owner@example.invalid",
+    )
+    other_owner = create_local_user(
+        session,
+        username="other-demo-owner",
+        display_name="Other Demo Owner",
+        email="other-demo-owner@example.invalid",
+    )
+    session.flush()
+
+    owner_learner = create_learner_for_user(
+        session, user_id=owner.id, display_name="Owner slice learner"
+    )
+    other_learner = create_learner_for_user(
+        session, user_id=other_owner.id, display_name="Other learner"
+    )
+    session.flush()
+
+    shared_locator = "docs/owner-slice/shared-locator.md"
+
+    verified_source_ids: list[str] = []
+    verified_node_ids: list[str] = []
+    for index in (1, 2):
+        ref = create_source_reference(
+            session,
+            source_type="markdown-file",
+            stable_locator=f"docs/owner-slice/topic-{index:02d}.md",
+            content=f"Owner slice note {index}.",
+            actor_id=actor_id,
+            source_visibility="local-only",
+        )
+        verified_source_ids.append(ref.id)
+        node = create_knowledge_node(
+            session,
+            title=f"Owner topic {index:02d}",
+            knowledge_type="conceptual",
+            scope="personal",
+            status="published",
+            actor_id=actor_id,
+            source_reference_id=ref.id,
+        )
+        verified_node_ids.append(node.id)
+    session.flush()
+
+    ambiguous_ref = create_source_reference(
+        session,
+        source_type="markdown-file",
+        stable_locator=shared_locator,
+        content="Ambiguous owner slice note A.",
+        actor_id=actor_id,
+        source_visibility="local-only",
+    )
+    create_source_reference(
+        session,
+        source_type="markdown-file",
+        stable_locator=shared_locator,
+        content="Ambiguous owner slice note B (same locator).",
+        actor_id=actor_id,
+        source_visibility="local-only",
+    )
+    ambiguous_node = create_knowledge_node(
+        session,
+        title="Owner topic ambiguous locator",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=actor_id,
+        source_reference_id=ambiguous_ref.id,
+    )
+    session.flush()
+
+    goal = create_learning_goal(
+        session,
+        learner_id=owner_learner.id,
+        title="Owner slice retention goal",
+        knowledge_type="conceptual",
+        target_node_ids=[*verified_node_ids, ambiguous_node.id],
+        ownership_scope="personal",
+    )
+    session.flush()
+
+    verified_prompt_ids: list[str] = []
+    for node_id, source_id, label in zip(
+        verified_node_ids,
+        verified_source_ids,
+        ("01", "02"),
+        strict=True,
+    ):
+        for action in SEED_COGNITIVE_ACTIONS:
+            prompt = create_prompt(
+                session,
+                target_node_id=node_id,
+                learning_goal_id=goal.id,
+                knowledge_type="conceptual",
+                intended_cognitive_action=action,
+                demand_level="medium",
+                expected_answer_form="short-text",
+                body=f"Owner slice prompt {label}: {action}.",
+                source_reference_ids=[source_id],
+                authoring_method="human-authored",
+                authoring_actor=actor_id,
+            )
+            publish_prompt(session, prompt, reviewing_actor=actor_id)
+            verified_prompt_ids.append(prompt.id)
+    session.flush()
+
+    for prompt_id, node_id in zip(verified_prompt_ids, _cycle_nodes(verified_node_ids, 6), strict=True):
+        create_attempt(
+            session,
+            learner_id=owner_learner.id,
+            prompt_id=prompt_id,
+            response_text="Owner slice response.",
+            feedback={
+                "goal": "Demonstrate retrieval",
+                "observed_evidence": "Key idea surfaced",
+                "next_action": "Review later",
+            },
+            confidence_rating=4,
+            elapsed_seconds=42,
+            evidence={
+                "knowledge_node_id": node_id,
+                "evidence_kind": "observed",
+                "correctness": True,
+                "normalized_score": 0.82,
+                "knowledge_type": "conceptual",
+                "demand_level": "medium",
+            },
+        )
+    session.flush()
+
+    for index, (node_id, reason_code) in enumerate(
+        zip(verified_node_ids, SEED_REASON_CODES[:2], strict=True)
+    ):
+        create_review_queue_item(
+            session,
+            learner_id=owner_learner.id,
+            knowledge_node_id=node_id,
+            reason_code=reason_code,
+            reason_explanation=f"Owner slice {reason_code}.",
+            due_at=datetime.now(UTC) + timedelta(days=index),
+            decision_log={"source": "owner-slice-fixture", "reason_code": reason_code},
+        )
+    session.flush()
+
+    owner_session = LLMSession(
+        mode="study-coach",
+        trace_class="formative",
+        provider="fake",
+        model="fake-learning-policy",
+        learner_id=owner_learner.id,
+        coaching_intensity="light",
+        input_tokens=90,
+        output_tokens=60,
+        cost_micro_usd=180,
+        redaction_applied=False,
+        redacted_span_count=0,
+        external_export_allowed=False,
+        response_summary="Owner slice formative session.",
+        is_replay=False,
+    )
+    session.add(owner_session)
+    session.flush()
+
+    # Noise: full synthetic demo seed (must not inflate the owner slice).
+    seed_minimum_demo(session, actor_id=DEMO_SEED_DEFAULT_ACTOR_ID)
+
+    other_ref = create_source_reference(
+        session,
+        source_type="markdown-file",
+        stable_locator="docs/other-owner/exclusive.md",
+        content="Other owner only.",
+        actor_id=actor_id,
+        source_visibility="local-only",
+    )
+    other_node = create_knowledge_node(
+        session,
+        title="Other owner topic",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=actor_id,
+        source_reference_id=other_ref.id,
+    )
+    other_goal = create_learning_goal(
+        session,
+        learner_id=other_learner.id,
+        title="Other owner goal",
+        knowledge_type="conceptual",
+        target_node_ids=[other_node.id],
+        ownership_scope="personal",
+    )
+    other_prompt = create_prompt(
+        session,
+        target_node_id=other_node.id,
+        learning_goal_id=other_goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="recall",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        body="Other owner prompt.",
+        source_reference_ids=[other_ref.id],
+        authoring_method="human-authored",
+        authoring_actor=actor_id,
+    )
+    publish_prompt(session, other_prompt, reviewing_actor=actor_id)
+    create_attempt(
+        session,
+        learner_id=other_learner.id,
+        prompt_id=other_prompt.id,
+        response_text="Other owner response.",
+        feedback={"goal": "x", "observed_evidence": "y", "next_action": "z"},
+        confidence_rating=3,
+        evidence={
+            "knowledge_node_id": other_node.id,
+            "evidence_kind": "observed",
+            "correctness": True,
+            "normalized_score": 0.5,
+            "knowledge_type": "conceptual",
+            "demand_level": "medium",
+        },
+    )
+    session.flush()
+
+    return MinimumDemoStatusFixtureResult(
+        owner_username=owner.username,
+        learner_id=owner_learner.id,
+        verified_topic_ids=tuple(verified_node_ids),
+        ambiguous_topic_id=ambiguous_node.id,
+        verified_source_reference_ids=tuple(verified_source_ids),
+        ambiguous_source_reference_id=ambiguous_ref.id,
+        shared_locator=shared_locator,
+        other_owner_username=other_owner.username,
+    )
+
+
 def _cycle_nodes(node_ids: list[str], target_count: int) -> list[str]:
     """Return ``target_count`` node ids by cycling through ``node_ids``.
 
@@ -288,13 +589,21 @@ def _cycle_nodes(node_ids: list[str], target_count: int) -> list[str]:
 
 
 __all__: tuple[str, ...] = (
+    "DEMO_SEED_DEFAULT_ACTOR_ID",
+    "DEMO_SEED_REVIEW_SOURCE",
+    "DEMO_SEED_STABLE_LOCATOR_PREFIX",
+    "MinimumDemoStatusFixtureResult",
     "SEED_COGNITIVE_ACTIONS",
     "SEED_NOTE_COUNT",
     "SEED_PROMPTS_PER_NOTE",
     "SEED_PROMPT_COUNT",
     "SEED_REASON_CODES",
     "SeedResult",
+    "ambiguous_stable_locators",
+    "is_synthetic_demo_seed_source_reference",
     "seed_minimum_demo",
+    "seed_minimum_demo_status_fixture",
+    "source_attribution_flags",
 )
 
 
