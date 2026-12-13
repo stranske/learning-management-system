@@ -475,10 +475,12 @@ def compute_owner_slice_demo_status(
 
     verified_topic_set = frozenset(topic_verified)
 
+    learner_goal_ids = select(LearningGoal.id).where(LearningGoal.learner_id == learner_id)
     prompt_rows = list(
         session.scalars(
             select(Prompt)
             .where(Prompt.target_node_id.in_(owned_selected_topic_ids))
+            .where(Prompt.learning_goal_id.in_(learner_goal_ids))
             .where(Prompt.status == "published")
         ).all()
     )
@@ -549,7 +551,7 @@ def compute_owner_slice_demo_status(
 
     verified_topics_without_published_prompt = tuple(
         topic_id
-        for topic_id in sorted(verified_topic_set)
+        for topic_id in topic_verified
         if not any(
             prompt.target_node_id == topic_id
             for prompt in prompt_rows
@@ -626,7 +628,7 @@ def compute_owner_slice_demo_status(
             key=DEMO_OWNER_SLICE_CRITERIA[4],
             verified_count=0,
             selected_count=len(verified_topic_set),
-            missing_ids=tuple(sorted(verified_topic_set)),
+            missing_ids=tuple(topic_verified),
             ambiguous_ids=(),
             excluded_seed_count=0,
         ),
@@ -673,7 +675,9 @@ def _knowledge_node_ids_in_learner_goals(session: Session, *, learner_id: str) -
     rows = session.scalars(
         select(learning_goal_nodes.c.knowledge_node_id)
         .join(LearningGoal, LearningGoal.id == learning_goal_nodes.c.learning_goal_id)
+        .join(KnowledgeNode, KnowledgeNode.id == learning_goal_nodes.c.knowledge_node_id)
         .where(LearningGoal.learner_id == learner_id)
+        .where(KnowledgeNode.ownership_scope == "personal")
     ).all()
     return frozenset(rows)
 
