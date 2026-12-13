@@ -381,7 +381,11 @@ def compute_owner_slice_demo_status(
     session: Session,
     selection: DemoOwnerSliceSelection,
 ) -> DemoOwnerSliceStatus:
-    """Aggregate verifiable evidence for criteria 1–5 without writing rows."""
+    """Aggregate verifiable evidence for criteria 1–5 without writing rows.
+
+    Topic-scoped ``missing_ids`` tuples preserve ``topic_verified`` selection order
+    (among attributable topics), not lexicographic UUID order.
+    """
     user = get_user_by_username(session, selection.owner_username)
     if user is None:
         raise ValueError(f"unknown owner username: {selection.owner_username}")
