@@ -218,8 +218,10 @@ def test_demo_run_evidence_rows_each_have_a_knowledge_node(demo_session: Session
         assert node_id, f"evidence {evidence_id} missing knowledge_node_id"
 
 
+@pytest.mark.parametrize("descending", [True, False], ids=["descending", "ascending"])
 def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_owner_slice(
     demo_session: Session,
+    descending: bool,
 ) -> None:
     """Owner slice status counts durable links and ignores seed noise (issue #913)."""
     fixture = seed_minimum_demo_status_fixture(demo_session)
@@ -232,13 +234,13 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
         ReviewQueueItem: demo_session.scalar(select(func.count(ReviewQueueItem.id))) or 0,
     }
 
-    # Select verified topics in reverse ID order so the test distinguishes input
-    # order from the order in the report, regardless of the generated UUIDs.
+    # Exercise both selection orders with randomly generated topic IDs.
+    selected_verified_topic_ids = tuple(sorted(fixture.verified_topic_ids, reverse=descending))
     sorted_verified_topic_ids = tuple(sorted(fixture.verified_topic_ids))
     selection = DemoOwnerSliceSelection(
         owner_username=fixture.owner_username,
         topic_ids=(
-            *reversed(sorted_verified_topic_ids),
+            *selected_verified_topic_ids,
             fixture.ambiguous_topic_id,
             fixture.other_topic_id,
         ),
