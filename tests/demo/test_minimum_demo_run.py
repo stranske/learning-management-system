@@ -354,6 +354,25 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     assert compute_owner_slice_demo_status(demo_session, selection).criteria[2] == attempts
 
 
+def test_demo_status_study_coach_missing_ids_follow_topic_selection_order(
+    demo_session: Session,
+) -> None:
+    """Criterion 5 must list missing study-coach topics in ``topic_ids`` order."""
+    fixture = seed_minimum_demo_status_fixture(demo_session)
+    demo_session.commit()
+
+    for topic_ids in (fixture.verified_topic_ids, tuple(reversed(fixture.verified_topic_ids))):
+        status = compute_owner_slice_demo_status(
+            demo_session,
+            DemoOwnerSliceSelection(
+                owner_username=fixture.owner_username,
+                topic_ids=topic_ids,
+                source_reference_ids=fixture.verified_source_reference_ids,
+            ),
+        )
+        assert status.criteria[4].missing_ids == topic_ids
+
+
 def test_demo_status_excludes_selected_seed_records_with_custom_actor(
     demo_session: Session,
 ) -> None:
