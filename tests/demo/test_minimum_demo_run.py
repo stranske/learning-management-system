@@ -16,7 +16,9 @@ These tests verify two properties the issue spec calls out explicitly:
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Generator
+from dataclasses import replace
 
 import pytest
 from sqlalchemy import create_engine, func, select
@@ -36,6 +38,8 @@ import lms.llm.proposals  # noqa: F401
 import lms.prompts.models  # noqa: F401
 import lms.scheduling.models  # noqa: F401
 import lms.sources.models  # noqa: F401
+from lms.__main__ import main
+from lms.auth.repository import LOCAL_DEV_USERNAME
 from lms.db.base import Base
 from lms.demo import (
     DemoOwnerSliceSelection,
@@ -53,8 +57,12 @@ from lms.demo_seed import (
     seed_minimum_demo_status_fixture,
 )
 from lms.evidence.models import Attempt, EvidenceRecord
+from lms.evidence.repository import create_attempt
+from lms.graphs.models import KnowledgeNode
+from lms.learners.models import LearningGoal
 from lms.llm.models import LLMSession
 from lms.prompts.models import Prompt
+from lms.prompts.repository import create_prompt, publish_prompt
 from lms.scheduling.models import ReviewQueueItem
 from lms.sources.models import SourceReference
 
@@ -286,6 +294,11 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     assert coach.verified_count == 0
     assert coach.selected_count == 2
     assert coach.missing_ids == fixture.verified_topic_ids
+    reversed_topic_ids = tuple(reversed(fixture.verified_topic_ids))
+    reversed_status = compute_owner_slice_demo_status(
+        demo_session, replace(selection, topic_ids=reversed_topic_ids)
+    )
+    assert reversed_status.criteria[4].missing_ids == reversed_topic_ids
     assert "5_study_coach_sessions_note" in rendered
     assert "not attributable to selected topics" in rendered
 
@@ -310,3 +323,142 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
 
     assert "criteria:" in rendered
     assert f"owner={fixture.owner_username}" in rendered
+
+    other_learner_id = demo_session.scalar(
+        select(LearningGoal.learner_id)
+        .join(Prompt)
+        .where(Prompt.target_node_id == fixture.other_topic_id)
+    )
+    missing_prompt = demo_session.get(Prompt, attempts.missing_ids[0])
+    assert other_learner_id is not None and other_learner_id != fixture.learner_id
+    assert missing_prompt is not None
+    create_attempt(
+        demo_session,
+        learner_id=other_learner_id,
+        prompt_id=missing_prompt.id,
+        response_text="Cross-owner response on a selected prompt.",
+        feedback={},
+        evidence={
+            "knowledge_node_id": missing_prompt.target_node_id,
+            "correctness": True,
+            "knowledge_type": missing_prompt.knowledge_type,
+            "demand_level": missing_prompt.demand_level,
+        },
+    )
+    demo_session.commit()
+    assert compute_owner_slice_demo_status(demo_session, selection).criteria[2] == attempts
+
+
+def test_demo_status_excludes_selected_seed_records_with_custom_actor(
+    demo_session: Session,
+) -> None:
+    seed = seed_minimum_demo(demo_session, actor_id="custom:seed-actor")
+    demo_session.commit()
+
+    status = compute_owner_slice_demo_status(
+        demo_session,
+        DemoOwnerSliceSelection(
+            owner_username=LOCAL_DEV_USERNAME,
+            topic_ids=seed.node_ids,
+            source_reference_ids=seed.source_reference_ids,
+        ),
+    )
+
+    assert status.learner_id == seed.learner_id
+    assert status.criteria[0].excluded_seed_count == len(seed.source_reference_ids) > 0
+    assert status.criteria[1].excluded_seed_count == len(seed.node_ids) > 0
+    assert all(criterion.verified_count == 0 for criterion in status.criteria)
+
+
+def test_demo_status_scopes_topics_and_prompts_to_the_personal_owner_slice(
+    demo_session: Session,
+) -> None:
+    fixture = seed_minimum_demo_status_fixture(demo_session)
+    personal_topic_id, institutional_topic_id = fixture.verified_topic_ids
+    personal_source_id, institutional_source_id = fixture.verified_source_reference_ids
+    personal_topic = demo_session.get(KnowledgeNode, personal_topic_id)
+    institutional_topic = demo_session.get(KnowledgeNode, institutional_topic_id)
+    other_goal = demo_session.scalar(
+        select(LearningGoal).join(Prompt).where(Prompt.target_node_id == fixture.other_topic_id)
+    )
+    assert personal_topic is not None and institutional_topic is not None and other_goal is not None
+
+    # Goal membership alone must not admit an institutional topic.
+    institutional_topic.ownership_scope = "institutional"
+    other_goal.target_nodes.append(personal_topic)
+    demo_session.flush()
+    other_prompt = create_prompt(
+        demo_session,
+        target_node_id=personal_topic_id,
+        learning_goal_id=other_goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="recall",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        body="Other owner's prompt for the shared topic.",
+        source_reference_ids=[personal_source_id],
+        authoring_method="human-authored",
+        authoring_actor="test:other-owner",
+    )
+    publish_prompt(demo_session, other_prompt, reviewing_actor="test:other-owner")
+    demo_session.commit()
+
+    status = compute_owner_slice_demo_status(
+        demo_session,
+        DemoOwnerSliceSelection(
+            owner_username=fixture.owner_username,
+            topic_ids=fixture.verified_topic_ids,
+            source_reference_ids=fixture.verified_source_reference_ids,
+        ),
+    )
+
+    notes, prompts, attempts, _, _ = status.criteria
+    assert notes.verified_count == 1
+    assert notes.missing_ids == (institutional_source_id,)
+    assert prompts.verified_count == 3
+    assert prompts.missing_ids == (institutional_topic_id,)
+    assert attempts.selected_count == 3
+
+
+def test_demo_status_cli_reports_manual_retention_without_writing(
+    demo_session: Session, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fixture = seed_minimum_demo_status_fixture(demo_session)
+    demo_session.commit()
+    engine = demo_session.get_bind()
+    monkeypatch.setattr("lms.db.session.get_engine", lambda: engine)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "lms",
+            "demo",
+            "status",
+            "--owner",
+            fixture.owner_username,
+            "--topic",
+            fixture.verified_topic_ids[0],
+            "--source",
+            fixture.verified_source_reference_ids[0],
+        ],
+    )
+
+    def row_counts() -> dict[str, int | None]:
+        return {
+            table.name: demo_session.scalar(select(func.count()).select_from(table))
+            for table in Base.metadata.sorted_tables
+        }
+
+    counts_before = row_counts()
+    changes_before = demo_session.scalar(select(func.total_changes()))
+    demo_session.commit()
+    assert main() is None
+
+    output = capsys.readouterr()
+    assert output.out.startswith("minimum demo status: ok\n")
+    assert f"owner={fixture.owner_username}\n" in output.out
+    assert "retention_protocol=manual" in output.out
+    assert "1_import_notes: verified=1/1" in output.out
+    assert output.err == ""
+    assert row_counts() == counts_before
+    assert demo_session.scalar(select(func.total_changes())) == changes_before
