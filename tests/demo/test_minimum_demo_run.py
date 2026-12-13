@@ -332,11 +332,25 @@ def test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_ow
     assert "manual_viewing=owner checks review queue reason codes and Inspect mastery" in rendered
     assert "retention_protocol=manual" in rendered
     assert "docs/handoff/demo-retention-protocol.md" in rendered
+    lines = rendered.splitlines()
+    assert (
+        f"- 1_import_notes: verified=3/6 excluded_seed=1 "
+        f"missing={fixture.other_source_reference_id} ambiguous={fixture.ambiguous_source_reference_id}"
+    ) in lines
+    assert (
+        f"- 2_retrieval_prompts: verified=6/9 excluded_seed=1 "
+        f"missing={missing_topic_id},{fixture.other_topic_id},{fixture.unlinked_topic_id},"
+        f"{fixture.promptless_topic_id} ambiguous={fixture.ambiguous_topic_id}"
+    ) in lines
+    assert (
+        f"- 3_attempts_and_evidence: verified=5/6 excluded_seed=0 "
+        f"missing={fixture.cross_topic_prompt_id} ambiguous=-"
+    ) in lines
     assert (
         f"- 5_study_coach_sessions: verified=0/{len(distinct_topic_ids)} "
         f"excluded_seed=0 missing={','.join(distinct_topic_ids)} ambiguous=-"
-    ) in rendered.splitlines()
+    ) in lines
     assert (
         "- 5_study_coach_sessions_note: learner-scoped sessions are not "
         "attributable to selected topics"
-    ) in rendered.splitlines()
+    ) in lines
