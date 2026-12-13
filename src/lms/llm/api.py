@@ -190,7 +190,7 @@ def _default_client() -> LLMClient:
         fake_responder=_fake_learning_policy_responder,
     )
     default_model = (
-        "claude-haiku-4-5" if default_provider == "anthropic" else "fake-learning-policy"
+        "claude-haiku-5-5" if default_provider == "anthropic" else "fake-learning-policy"
     )
     config = load_runtime_llm_config(
         default_provider=default_provider,

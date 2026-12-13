@@ -250,7 +250,7 @@ def test_authoring_assist_uses_environment_llm_config(
     expected_model = (
         "operator-authoring-model"
         if override_model
-        else ("claude-haiku-4-5" if api_key else "fake-authoring-model")
+        else ("claude-haiku-5-5" if api_key else "fake-authoring-model")
     )
     calls: list[dict[str, object]] = []
 

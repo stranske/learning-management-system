@@ -167,6 +167,26 @@ def test_anthropic_provider_runs_sonnet_5_5_without_upfront_thinking() -> None:
     assert "temperature" not in call
 
 
+@pytest.mark.parametrize(("input_tokens", "expected_cost"), [(100_000, 10_200), (100_001, 51_000)])
+def test_haiku_5_5_prices_usage_and_preserves_answer_budget(
+    input_tokens: int, expected_cost: int
+) -> None:
+    factory = _stub_factory(input_tokens=input_tokens, output_tokens=400)
+    provider = AnthropicProvider(api_key="test-key", client_factory=factory)
+
+    response = provider.complete(
+        model="claude-haiku-5-5",
+        prompt="Explain spaced retrieval.",
+        max_tokens=None,
+        timeout_seconds=None,
+    )
+
+    assert response.cost_micro_usd == expected_cost
+    call = provider._client.messages.calls[0]  # noqa: SLF001
+    assert call["thinking"] == {"type": "disabled"}
+    assert call["max_tokens"] == provider.default_max_tokens
+
+
 def test_anthropic_provider_omits_timeout_when_not_set() -> None:
     factory = _stub_factory()
     provider = AnthropicProvider(api_key="test-key", client_factory=factory)
