@@ -270,6 +270,7 @@ pluggy==1.6.0
     # via
     #   pytest
     #   pytest-cov
+    #   pytest-xdist
 prometheus-client==0.25.0
     # via jupyter-server
 prompt-toolkit==3.0.52
@@ -325,7 +326,7 @@ pytest-regressions==2.11.0
     # via
     #   lms (pyproject.toml)
     #   app-baseline-kit
-pytest-xdist==3.8.0
+pytest-xdist==3.9.0
     # via lms (pyproject.toml)
 python-dateutil==2.9.0.post0
     # via
@@ -376,7 +377,7 @@ rpds-py==0.30.0
     # via
     #   jsonschema
     #   referencing
-ruff==0.17.6
+ruff==0.17.7
     # via lms (pyproject.toml)
 send2trash==2.1.0
     # via jupyter-server
