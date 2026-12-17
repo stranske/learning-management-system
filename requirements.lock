@@ -80,7 +80,7 @@ execnet==2.1.2
     # via pytest-xdist
 executing==2.3.0
     # via stack-data
-fastapi==0.165.1
+fastapi==0.168.1
     # via lms (pyproject.toml)
 fastjsonschema==2.22.3
     # via nbformat
@@ -456,7 +456,6 @@ typing-extensions==4.16.0
     # via
     #   alembic
     #   anthropic
-    #   anyio
     #   beautifulsoup4
     #   fastapi
     #   fsrs
