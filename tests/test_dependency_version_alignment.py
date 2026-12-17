@@ -110,9 +110,9 @@ def test_fastapi_install_stays_on_compose_validated_minor() -> None:
     requirement = next(
         dependency for dependency in dependencies if dependency.startswith("fastapi")
     )
-    assert requirement == "fastapi>=0.165,<0.166"
+    assert requirement == "fastapi>=0.168,<0.169"
 
     for lock_name in ("requirements.lock", "requirements-dev.lock"):
         version = _load_lock_versions(Path(lock_name))["fastapi"]
         pinned = tuple(int(part) for part in version.split("."))
-        assert (0, 165, 0) <= pinned < (0, 166), f"{lock_name} pins unsupported FastAPI {version}"
+        assert (0, 168, 0) <= pinned < (0, 169), f"{lock_name} pins unsupported FastAPI {version}"

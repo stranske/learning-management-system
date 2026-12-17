@@ -17,6 +17,8 @@ anyio==4.13.0
     #   jupyter-server
     #   starlette
     #   watchfiles
+appnope==1.0.0
+    # via ipykernel
 argon2-cffi==25.1.0
     # via
     #   lms (pyproject.toml)
@@ -74,7 +76,7 @@ execnet==2.1.2
     # via pytest-xdist
 executing==2.2.1
     # via stack-data
-fastapi==0.165.1
+fastapi==0.168.2
     # via lms (pyproject.toml)
 fastjsonschema==2.21.2
     # via nbformat
