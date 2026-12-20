@@ -17,8 +17,6 @@ anyio==4.13.0
     #   jupyter-server
     #   starlette
     #   watchfiles
-appnope==1.0.0
-    # via ipykernel
 argon2-cffi==25.1.0
     # via
     #   lms (pyproject.toml)
