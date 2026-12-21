@@ -91,6 +91,26 @@ def test_pytest_addopts_covers_lms_package() -> None:
     assert "--cov=lms" in addopts, "pytest addopts must collect coverage for lms package"
 
 
+def test_pytest_addopts_do_not_disable_coverage_floor() -> None:
+    opts = _load()["tool"]["pytest"]["ini_options"]
+    addopts = opts.get("addopts", "")
+    assert "--cov-fail-under=0" not in addopts, (
+        "pytest addopts must not zero the coverage floor; issue #927 scopes the "
+        "named demo acceptance command in tests/conftest.py instead"
+    )
+
+
+def test_issue_927_demo_acceptance_cov_exception_is_scoped_in_conftest() -> None:
+    conftest = Path(__file__).resolve().parent / "conftest.py"
+    text = conftest.read_text(encoding="utf-8")
+    assert "pytest_configure" in text
+    assert (
+        "test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_owner_slice"
+        in text
+    )
+    assert "cov_fail_under = 0" in text
+
+
 def test_coverage_fail_under_at_least_80() -> None:
     report = _load()["tool"]["coverage"]["report"]
     fail_under = report.get("fail_under", 0)
