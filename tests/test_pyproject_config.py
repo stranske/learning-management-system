@@ -91,6 +91,15 @@ def test_pytest_addopts_covers_lms_package() -> None:
     assert "--cov=lms" in addopts, "pytest addopts must collect coverage for lms package"
 
 
+def test_pytest_addopts_default_cov_fail_under_is_zero() -> None:
+    opts = _load()["tool"]["pytest"]["ini_options"]
+    addopts = opts.get("addopts", "")
+    assert "--cov-fail-under=0" in addopts, (
+        "pytest addopts must default cov fail-under to 0 so focused runs pass; "
+        "CI passes --cov-fail-under=80 for full-suite enforcement"
+    )
+
+
 def test_coverage_fail_under_at_least_80() -> None:
     report = _load()["tool"]["coverage"]["report"]
     fail_under = report.get("fail_under", 0)

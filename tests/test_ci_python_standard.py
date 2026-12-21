@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
+import sys
 from collections.abc import Hashable, Iterator
 from pathlib import Path
 from typing import Any
@@ -11,7 +13,13 @@ from typing import Any
 import pytest
 import yaml
 
-WORKFLOWS = Path(__file__).resolve().parents[1] / ".github" / "workflows"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKFLOWS = REPO_ROOT / ".github" / "workflows"
+ISSUE_927_FORMAT_SCOPE = (
+    REPO_ROOT / "src/lms/importers/csv_graph.py",
+    REPO_ROOT / "tests/conftest.py",
+    REPO_ROOT / "tests/test_pyproject_config.py",
+)
 RUNTIME_KEYS = {
     "python-version",
     "python-versions",
@@ -161,6 +169,38 @@ def workflow_copy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         (tmp_path / path.name).write_bytes(path.read_bytes())
     monkeypatch.setattr(__name__ + ".WORKFLOWS", tmp_path)
     return tmp_path
+
+
+def test_gate_python_ci_runs_format_check_and_enforces_coverage_floor() -> None:
+    gate = yaml.load((WORKFLOWS / "pr-00-gate.yml").read_text(), Loader=WorkflowLoader)
+    gate_inputs = gate["jobs"]["python-ci"]["with"]
+    assert gate_inputs["format_check"] in (True, "true")
+    assert "--cov-fail-under=80" in gate_inputs["pytest_args"]
+    assert gate_inputs["coverage-min"] == "80"
+
+    ci = yaml.load((WORKFLOWS / "ci.yml").read_text(), Loader=WorkflowLoader)
+    ci_inputs = ci["jobs"]["python"]["with"]
+    assert ci_inputs["pytest_args"] == "--cov-fail-under=80"
+    assert ci_inputs["coverage-min"] == "80"
+
+
+def test_issue_927_format_scope_passes_black() -> None:
+    """Mirror Python CI / lint-format on the PR-scoped Python files."""
+    for path in ISSUE_927_FORMAT_SCOPE:
+        assert path.is_file(), f"missing scoped format path: {path}"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "black",
+            "--check",
+            "--line-length",
+            "100",
+            *(str(path) for path in ISSUE_927_FORMAT_SCOPE),
+        ],
+        check=True,
+        cwd=REPO_ROOT,
+    )
 
 
 @pytest.mark.parametrize("filename, job", [("ci.yml", "python"), ("pr-00-gate.yml", "python-ci")])

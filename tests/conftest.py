@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-import os
-import shlex
 from collections.abc import Generator
-from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
@@ -32,33 +29,6 @@ from lms.learners.models import LearningGoal
 from lms.prompts.models import Prompt, PromptVersion
 from lms.prompts.repository import publish_prompt
 from lms.sources.models import SourceReference
-
-
-def pytest_configure(config: pytest.Config) -> None:
-    """Apply the suite-wide coverage minimum outside the named demo acceptance run."""
-    keyword = (
-        "test_weekly_review_report_verifiable_minimum_demo_evidence_for_a_selected_owner_slice"
-    )
-    demo_file = config.rootpath / "tests/demo/test_minimum_demo_run.py"
-    if config.option.keyword != keyword or len(config.args) != 1:
-        return
-    if Path(config.args[0]).resolve() != demo_file:
-        return
-
-    coverage_args = [
-        *config.getini("addopts"),
-        *shlex.split(os.environ.get("PYTEST_ADDOPTS", "")),
-        *config.invocation_params.args,
-    ]
-    if any(
-        arg == "--cov-fail-under" or arg.startswith("--cov-fail-under=") for arg in coverage_args
-    ):
-        return
-
-    config.option.cov_fail_under = 0
-    cov_plugin = config.pluginmanager.get_plugin("_cov")
-    if cov_plugin is not None:
-        cov_plugin.options.cov_fail_under = 0
 
 
 @pytest.fixture
