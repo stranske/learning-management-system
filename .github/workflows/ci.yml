@@ -31,4 +31,5 @@ jobs:
       typecheck: true
       coverage: true
       coverage-min: '80'
+      pytest_args: '--cov-fail-under=80'
     secrets: inherit

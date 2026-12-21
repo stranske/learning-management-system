@@ -301,9 +301,7 @@ def build_csv_note_resolver(
     matches import time. Missing files, missing rows, duplicate matches and
     references with no imported node return ``UnresolvedNote``.
     """
-    rows_by_path: dict[
-        Path, dict[tuple[str, str], list[dict[str, str]]] | UnresolvedNote
-    ] = {}
+    rows_by_path: dict[Path, dict[tuple[str, str], list[dict[str, str]]] | UnresolvedNote] = {}
 
     def _rows(path: Path) -> dict[tuple[str, str], list[dict[str, str]]] | UnresolvedNote:
         if path not in rows_by_path:
