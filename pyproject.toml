@@ -122,10 +122,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# --cov-fail-under=0 keeps the named minimum-demo focused command (issue #921/#927)
-# green while the repo-wide 80% threshold stays in [tool.coverage.report] and CI
-# pytest_args pass --cov-fail-under=80 for full-suite runs.
-addopts = "-v --cov=lms --cov-report=term-missing --cov-report=xml --cov-fail-under=0"
+addopts = "-v --cov=lms --cov-report=term-missing --cov-report=xml"
 pythonpath = ["src"]
 markers = [
     "slow: integration-style tests excluded from default keepalive verification lanes",
