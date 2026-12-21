@@ -122,10 +122,7 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# --cov-fail-under=0 keeps partial and named minimum-demo focused commands green.
-# Full-suite enforcement uses [tool.coverage.report].fail_under plus CI/Gate
-# pytest_args that pass --cov-fail-under=80.
-addopts = "-v --cov=lms --cov-report=term-missing --cov-report=xml --cov-fail-under=0"
+addopts = "-v --cov=lms --cov-report=term-missing --cov-report=xml"
 pythonpath = ["src"]
 markers = [
     "slow: integration-style tests excluded from default keepalive verification lanes",
