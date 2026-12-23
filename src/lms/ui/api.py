@@ -446,8 +446,12 @@ def _review_surface(
         scope=ownership_scope,
         settings=SchedulerSettings(daily_cap=daily_cap),
     )
-    schedules = list_review_schedules(session, learner_id=learner_id, limit=50)
-    decisions = list_scheduler_decisions(session, learner_id=learner_id, limit=50)
+    schedules = list_review_schedules(
+        session, scope=ownership_scope, learner_id=learner_id, limit=50
+    )
+    decisions = list_scheduler_decisions(
+        session, scope=ownership_scope, learner_id=learner_id, limit=50
+    )
     policies = list_review_policies(session, limit=50)
     zone = _learner_zone(session, learner_id)
     titles = _node_titles(session, [item.knowledge_node_id for item in overview.items])
