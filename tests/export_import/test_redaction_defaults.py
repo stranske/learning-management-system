@@ -774,7 +774,9 @@ def _seed_authoring_assist_dependencies(
 
 
 @pytest.mark.parametrize(
-    "export_options", [{}, {"include_source_content": "none"}], ids=["default", "none"]
+    "export_options",
+    [{}, {"include_source_content": "public-only"}, {"include_source_content": "none"}],
+    ids=["default", "public-only", "none"],
 )
 def test_authoring_assist_local_only_source_redacts_prompt_version_body(
     db_session: Session, export_options: dict[str, str]
@@ -883,6 +885,158 @@ def test_authoring_assist_local_only_source_preserves_body_when_export_opts_in(
     records = [json.loads(line) for line in stream.splitlines()]
     version = next(entry["record"] for entry in records if entry["type"] == "PromptVersion")
     assert sentinel in version["body"]
+
+
+@pytest.mark.parametrize("content_mode", ["public-only", "none", "all"])
+@pytest.mark.parametrize("source_visibility", ["public", "local-only"])
+def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
+    db_session: Session, source_visibility: str, content_mode: str
+) -> None:
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = f"SENTINEL_PROMPT_VERSION_MODE_{source_visibility}_{content_mode}_941"
+    user = User(id="user-pv", email="pv@example.test", username="pv", display_name="PV")
+    learner = Learner(id="learner-pv", user_id=user.id, display_name="PV")
+    source = SourceReference(
+        id="source-pv",
+        source_type="markdown-file",
+        stable_locator="notes/pv.md",
+        content_hash="hash-pv",
+        source_visibility=source_visibility,
+    )
+    node = KnowledgeNode(
+        id="node-pv",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-pv",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-pv",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method="llm-generated",
+        authoring_actor="user:pv",
+        llm_model="fake-model",
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-pv",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:pv",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    stream = "\n".join(
+        export_jsonl(
+            db_session,
+            include_source_content=content_mode,
+            confirm_all=content_mode == "all",
+        )
+    )
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    visible = content_mode == "all" or (
+        content_mode == "public-only" and source_visibility == "public"
+    )
+    assert (sentinel in stream) is visible
+    if visible:
+        assert exported_version["body"] == sentinel
+    else:
+        assert exported_version["body"] == "[redacted: source-derived prompt body]"
+    assert db_session.get(PromptVersion, "prompt-version-pv").body == sentinel
+
+
+def test_human_authored_prompt_version_body_not_redacted_for_local_source(
+    db_session: Session,
+) -> None:
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = "SENTINEL_HUMAN_AUTHORED_PROMPT_BODY_941"
+    user = User(id="user-human", email="h@example.test", username="human", display_name="Human")
+    learner = Learner(id="learner-human", user_id=user.id, display_name="Human")
+    source = SourceReference(
+        id="source-human",
+        source_type="markdown-file",
+        stable_locator="notes/human.md",
+        content_hash="hash-human",
+        source_visibility="local-only",
+    )
+    node = KnowledgeNode(
+        id="node-human",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-human",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-human",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method="human-authored",
+        authoring_actor="user:human",
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-human",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:human",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+
+    for options in ({}, {"include_source_content": "none"}):
+        stream = "\n".join(export_jsonl(db_session, **options))
+        exported = next(
+            entry["record"]
+            for entry in map(json.loads, stream.splitlines())
+            if entry["type"] == "PromptVersion"
+        )
+        assert sentinel in stream
+        assert exported["body"] == sentinel
 
 
 def test_authoring_assist_public_source_keeps_prompt_version_body_in_default_export(
