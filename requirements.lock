@@ -224,7 +224,7 @@ mistune==3.4.0
     # via
     #   lms (pyproject.toml)
     #   nbconvert
-mypy==2.4.1
+mypy==2.5.0
     # via lms (pyproject.toml)
 mypy-extensions==1.2.0
     # via
@@ -396,7 +396,7 @@ rpds-py==2026.9.1
     # via
     #   jsonschema
     #   referencing
-ruff==0.17.7
+ruff==0.17.8
     # via lms (pyproject.toml)
 send2trash==2.2.0
     # via jupyter-server
