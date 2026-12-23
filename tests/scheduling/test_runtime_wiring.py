@@ -33,8 +33,13 @@ from lms.scheduling.models import (
     ReviewSchedule,
     SchedulerDecision,
 )
-from lms.scheduling.repository import complete_review_queue_item, create_review_queue_item
-from lms.scheduling.service import schedule_from_attempt
+from lms.scheduling.repository import (
+    complete_review_queue_item,
+    create_review_queue_item,
+    list_review_schedules,
+    list_scheduler_decisions,
+)
+from lms.scheduling.service import schedule_from_attempt, seed_new_learning_item
 from lms.settings import Settings, get_settings
 from tests.scheduling.test_review_queue import _make_attempt
 
@@ -101,6 +106,51 @@ def _seed_authenticated_rubric_attempt(
             rubric.criteria[0].id,
             node.id,
         )
+
+
+def test_seed_new_learning_item_persists_scope_for_repository_list_filters(
+    db_session: Session,
+) -> None:
+    """Write path in service records ownership_scope; list queries filter via KnowledgeNode."""
+    learner_id = "learner-scope-list"
+    node_ids: dict[str, str] = {}
+    for scope in ("personal", "institutional"):
+        node = create_knowledge_node(
+            db_session,
+            title=f"{scope} seed node",
+            knowledge_type="conceptual",
+            scope=scope,
+            actor_id="user:scope",
+            status="published",
+        )
+        node_ids[scope] = node.id
+        seed_new_learning_item(
+            db_session,
+            learner_id=learner_id,
+            knowledge_node_id=node.id,
+        )
+    db_session.commit()
+
+    for scope in ("personal", "institutional"):
+        schedules = list_review_schedules(db_session, scope=scope, learner_id=learner_id, limit=10)
+        assert len(schedules) == 1
+        assert schedules[0].knowledge_node_id == node_ids[scope]
+        assert schedules[0].ownership_scope == scope
+        decisions = list_scheduler_decisions(
+            db_session, scope=scope, learner_id=learner_id, limit=10
+        )
+        assert len(decisions) == 1
+        assert decisions[0].knowledge_node_id == node_ids[scope]
+        assert decisions[0].ownership_scope == scope
+
+    cross_scope = list_review_schedules(
+        db_session,
+        scope="personal",
+        learner_id=learner_id,
+        knowledge_node_id=node_ids["institutional"],
+        limit=10,
+    )
+    assert cross_scope == []
 
 
 @pytest.mark.parametrize(
