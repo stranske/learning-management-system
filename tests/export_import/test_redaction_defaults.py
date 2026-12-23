@@ -974,6 +974,99 @@ def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
     assert db_session.get(PromptVersion, "prompt-version-pv").body == sentinel
 
 
+@pytest.mark.parametrize("content_mode", ["public-only", "none", "all"])
+def test_llm_generated_prompt_version_unresolved_source_requires_explicit_opt_in(
+    db_session: Session, content_mode: str
+) -> None:
+    """Fail closed when a linked source row is unavailable during export."""
+    from unittest.mock import patch
+
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = "SENTINEL_UNRESOLVED_PROMPT_VERSION_BODY_941"
+    source_id = "missing-source-pv"
+    user = User(id="user-unres", email="u@example.test", username="unres", display_name="U")
+    learner = Learner(id="learner-unres", user_id=user.id, display_name="U")
+    source = SourceReference(
+        id=source_id,
+        source_type="markdown-file",
+        stable_locator="notes/missing.md",
+        content_hash="hash-missing",
+        source_visibility="public",
+    )
+    node = KnowledgeNode(
+        id="node-unres",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-unres",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-unres",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method="llm-generated",
+        authoring_actor="user:unres",
+        llm_model="fake-model",
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-unres",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:unres",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    get_record = db_session.get
+
+    def get_with_missing_source(model, record_id, **kwargs):
+        if model is SourceReference and record_id == source_id:
+            return None
+        return get_record(model, record_id, **kwargs)
+
+    with patch.object(db_session, "get", side_effect=get_with_missing_source):
+        stream = "\n".join(
+            export_jsonl(
+                db_session,
+                include_source_content=content_mode,
+                confirm_all=content_mode == "all",
+            )
+        )
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    visible = content_mode == "all"
+    assert (sentinel in stream) is visible
+    if visible:
+        assert exported_version["body"] == sentinel
+    else:
+        assert exported_version["body"] == "[redacted: source-derived prompt body]"
+    assert db_session.get(PromptVersion, "prompt-version-unres").body == sentinel
+
+
 def test_human_authored_prompt_version_body_not_redacted_for_local_source(
     db_session: Session,
 ) -> None:
