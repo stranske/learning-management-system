@@ -696,11 +696,27 @@ def test_deployed_scheduler_decisions_resolve_owner_and_reject_foreign_learner(
         session.add(other_user)
         session.add(Learner(id="learner-owned", user_id=current_user.id, display_name="Owned"))
         session.add(Learner(id="learner-other", user_id=other_user.id, display_name="Other"))
+        owned_node = create_knowledge_node(
+            session,
+            title="Owned scheduler node",
+            knowledge_type="conceptual",
+            scope="personal",
+            actor_id=current_user.id,
+            status="published",
+        )
+        other_node = create_knowledge_node(
+            session,
+            title="Other scheduler node",
+            knowledge_type="conceptual",
+            scope="personal",
+            actor_id=other_user.id,
+            status="published",
+        )
         session.commit()
         owned_attempt, owned_evidence = _make_attempt(
             session,
             learner_id="learner-owned",
-            knowledge_node_id="node-owned",
+            knowledge_node_id=owned_node.id,
             correctness=False,
             normalized_score=0.1,
         )
@@ -708,7 +724,7 @@ def test_deployed_scheduler_decisions_resolve_owner_and_reject_foreign_learner(
         other_attempt, other_evidence = _make_attempt(
             session,
             learner_id="learner-other",
-            knowledge_node_id="node-other",
+            knowledge_node_id=other_node.id,
             correctness=False,
             normalized_score=0.1,
         )
