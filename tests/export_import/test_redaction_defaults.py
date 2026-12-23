@@ -887,17 +887,20 @@ def test_authoring_assist_local_only_source_preserves_body_when_export_opts_in(
     assert sentinel in version["body"]
 
 
+@pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
 @pytest.mark.parametrize("content_mode", ["public-only", "none", "all"])
 @pytest.mark.parametrize("source_visibility", ["public", "local-only"])
 def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
-    db_session: Session, source_visibility: str, content_mode: str
+    db_session: Session, authoring_method: str, source_visibility: str, content_mode: str
 ) -> None:
     from lms.auth.models import User
     from lms.graphs.models import KnowledgeNode
     from lms.learners.models import Learner, LearningGoal
     from lms.prompts.models import Prompt, PromptVersion
 
-    sentinel = f"SENTINEL_PROMPT_VERSION_MODE_{source_visibility}_{content_mode}_941"
+    sentinel = (
+        f"SENTINEL_PROMPT_VERSION_MODE_{authoring_method}_{source_visibility}_{content_mode}_941"
+    )
     user = User(id="user-pv", email="pv@example.test", username="pv", display_name="PV")
     learner = Learner(id="learner-pv", user_id=user.id, display_name="PV")
     source = SourceReference(
@@ -932,9 +935,9 @@ def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
         demand_level="medium",
         expected_answer_form="short-text",
         status="draft",
-        authoring_method="llm-generated",
+        authoring_method=authoring_method,
         authoring_actor="user:pv",
-        llm_model="fake-model",
+        llm_model="fake-model" if authoring_method == "llm-generated" else None,
     )
     prompt.source_references.append(source)
     version = PromptVersion(
