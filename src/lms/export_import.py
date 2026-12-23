@@ -444,6 +444,7 @@ REDACTED_FIELD_VALUES: dict[tuple[str, str], Any] = {
     ("CapabilityEstimate", "commentary"): "[redacted: inferred capability commentary]",
     ("EvidencePacket", "packet_metadata"): {},
     ("KnowledgeNode", "description"): None,
+    ("PromptVersion", "body"): "[redacted: source-derived prompt body]",
 }
 ALL_VALUE = "all"
 
@@ -595,6 +596,10 @@ def _export_statement(model: type[Any]) -> Any:
         return statement.options(selectinload(LearningGoal.target_nodes))
     if model is Prompt:
         return statement.options(selectinload(Prompt.source_references))
+    if model is PromptVersion:
+        return statement.options(
+            selectinload(PromptVersion.prompt).selectinload(Prompt.source_references)
+        )
     if model is CapabilityTarget:
         return statement.options(
             selectinload(CapabilityTarget.target_nodes),
@@ -632,6 +637,20 @@ def _model_to_record(
             )
             if source is None or source.source_visibility != "public":
                 redacted_fields.add("description")
+    if isinstance(row, PromptVersion) and include_source_content != ALL_VALUE:
+        prompt = row.prompt if row.prompt is not None else session.get(Prompt, row.prompt_id)
+        if prompt is not None and prompt.authoring_method in {"imported", "llm-generated"}:
+            if include_source_content == "none":
+                redacted_fields.add("body")
+            else:
+                source_ids = [reference.id for reference in prompt.source_references]
+                for source_id in source_ids:
+                    source = session.get(SourceReference, source_id)
+                    if source is None or source.source_visibility != "public":
+                        redacted_fields.add("body")
+                        break
+                if not source_ids:
+                    redacted_fields.add("body")
     source_content_fields = set()
     if record_type == "SourceReference" and include_source_content != ALL_VALUE:
         source_content_fields = SOURCE_CONTENT_FIELDS

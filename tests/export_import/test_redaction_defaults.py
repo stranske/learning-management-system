@@ -724,3 +724,216 @@ def test_mixed_visibility_round_trip_preserves_only_exported_excerpts(
                 assert (sentinel in restored_stream) is visible
     finally:
         engine.dispose()
+
+
+def _seed_authoring_assist_dependencies(
+    db_session: Session, *, source_visibility: str
+) -> dict[str, str]:
+    from lms.auth.models import User
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.sources.repository import create_source_reference
+
+    user = User(
+        id="user-authoring", email="a@example.test", username="author", display_name="Author"
+    )
+    db_session.add(user)
+    db_session.flush()
+    node = create_knowledge_node(
+        db_session,
+        title="Target concept",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id="user:author",
+    )
+    learner = create_learner_for_user(db_session, user_id=user.id, display_name="Author")
+    goal = create_learning_goal(
+        db_session,
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+    )
+    source = create_source_reference(
+        db_session,
+        source_type="url",
+        stable_locator="https://example.test/private-source",
+        content="local-only source excerpt",
+        actor_id="user:author",
+        source_visibility=source_visibility,
+    )
+    db_session.commit()
+    return {
+        "node_id": node.id,
+        "goal_id": goal.id,
+        "source_id": source.id,
+        "learner_id": learner.id,
+    }
+
+
+@pytest.mark.parametrize(
+    "export_options", [{}, {"include_source_content": "none"}], ids=["default", "none"]
+)
+def test_authoring_assist_local_only_source_redacts_prompt_version_body(
+    db_session: Session, export_options: dict[str, str]
+) -> None:
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+
+    sentinel = "SENTINEL_AUTHORING_PRIVATE_PROMPT_BODY_941"
+    ids = _seed_authoring_assist_dependencies(db_session, source_visibility="local-only")
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\nhttps://example.test/private-source"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    result = propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=ids["source_id"],
+        target_node_id=ids["node_id"],
+        learning_goal_id=ids["goal_id"],
+        actor_id="user:author",
+        draft=draft,
+        learner_id=ids["learner_id"],
+    )
+    db_session.commit()
+    assert sentinel in result.prompt.versions[0].body
+    assert sentinel in result.knowledge_node.description
+
+    lines = list(export_jsonl(db_session, **export_options))
+    stream = "\n".join(lines)
+    assert sentinel not in stream
+    records = [json.loads(line) for line in lines]
+    version_rows = [entry["record"] for entry in records if entry["type"] == "PromptVersion"]
+    assert len(version_rows) == 1
+    assert version_rows[0]["body"] == "[redacted: source-derived prompt body]"
+    node_rows = [entry["record"] for entry in records if entry["type"] == "KnowledgeNode"]
+    proposed = next(row for row in node_rows if row["id"] == result.knowledge_node.id)
+    assert proposed["description"] is None
+
+
+def test_authoring_assist_local_only_source_preserves_body_when_export_opts_in(
+    db_session: Session,
+) -> None:
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+
+    sentinel = "SENTINEL_AUTHORING_PRIVATE_OPT_IN_BODY_941"
+    ids = _seed_authoring_assist_dependencies(db_session, source_visibility="local-only")
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\nhttps://example.test/private-source"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=ids["source_id"],
+        target_node_id=ids["node_id"],
+        learning_goal_id=ids["goal_id"],
+        actor_id="user:author",
+        draft=draft,
+        learner_id=ids["learner_id"],
+    )
+    db_session.commit()
+
+    stream = "\n".join(export_jsonl(db_session, include_source_content="all", confirm_all=True))
+    assert sentinel in stream
+    records = [json.loads(line) for line in stream.splitlines()]
+    version = next(entry["record"] for entry in records if entry["type"] == "PromptVersion")
+    assert sentinel in version["body"]
+
+
+def test_authoring_assist_public_source_keeps_prompt_version_body_in_default_export(
+    db_session: Session,
+) -> None:
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+
+    sentinel = "SENTINEL_AUTHORING_PUBLIC_PROMPT_BODY_941"
+    ids = _seed_authoring_assist_dependencies(db_session, source_visibility="public")
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\nhttps://example.test/private-source"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=ids["source_id"],
+        target_node_id=ids["node_id"],
+        learning_goal_id=ids["goal_id"],
+        actor_id="user:author",
+        draft=draft,
+        learner_id=ids["learner_id"],
+    )
+    db_session.commit()
+
+    stream = "\n".join(export_jsonl(db_session))
+    assert sentinel in stream
+    version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert sentinel in version["body"]
