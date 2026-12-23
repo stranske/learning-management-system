@@ -360,13 +360,19 @@ def list_review_policies(
 def list_review_schedules(
     session: Session,
     *,
+    scope: OwnershipScope,
     learner_id: str | None = None,
     knowledge_node_id: str | None = None,
     schedule_state: str | None = None,
     limit: int = 100,
 ) -> Sequence[ReviewSchedule]:
     """List durable schedule records with optional learner/node filters."""
-    statement = select(ReviewSchedule)
+    _require_ownership_scope(scope)
+    statement = (
+        select(ReviewSchedule)
+        .join(KnowledgeNode, KnowledgeNode.id == ReviewSchedule.knowledge_node_id)
+        .where(KnowledgeNode.ownership_scope == scope)
+    )
     if learner_id is not None:
         statement = statement.where(ReviewSchedule.learner_id == learner_id)
     if knowledge_node_id is not None:
@@ -384,13 +390,19 @@ def list_review_schedules(
 def list_scheduler_decisions(
     session: Session,
     *,
+    scope: OwnershipScope,
     learner_id: str | None = None,
     knowledge_node_id: str | None = None,
     reason_code: str | None = None,
     limit: int = 100,
 ) -> Sequence[SchedulerDecision]:
     """List explainable scheduler decisions with optional filters."""
-    statement = select(SchedulerDecision)
+    _require_ownership_scope(scope)
+    statement = (
+        select(SchedulerDecision)
+        .join(KnowledgeNode, KnowledgeNode.id == SchedulerDecision.knowledge_node_id)
+        .where(KnowledgeNode.ownership_scope == scope)
+    )
     if learner_id is not None:
         statement = statement.where(SchedulerDecision.learner_id == learner_id)
     if knowledge_node_id is not None:

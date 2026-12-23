@@ -42,6 +42,10 @@ from lms.scheduling.service import DEFAULT_DAILY_CAP, SchedulerSettings, get_rev
 router = APIRouter(tags=["scheduling"])
 SessionDep = Annotated[Session, Depends(get_session)]
 CurrentUserDep = Annotated[User, Depends(require_authenticated_user)]
+OwnershipScopeQuery = Annotated[
+    OwnershipScope,
+    Query(description="Ownership scope whose queue items and backlog are returned."),
+]
 
 
 def _queue_item_read(item: ReviewQueueItem, ownership_scope: str | None) -> ReviewQueueItemRead:
@@ -76,10 +80,7 @@ def list_review_queue_route(
             description="Maximum pending items to return for today's review load.",
         ),
     ] = DEFAULT_DAILY_CAP,
-    ownership_scope: Annotated[
-        OwnershipScope,
-        Query(description="Ownership scope whose queue items and backlog are returned."),
-    ] = "personal",
+    ownership_scope: OwnershipScopeQuery = "personal",
 ) -> ReviewQueueResponse:
     """Return review queue items with reason codes, explanations, and backlog context."""
     require_learner_ownership(session, user=current_user, settings=settings, learner_id=learner_id)
@@ -254,6 +255,7 @@ def list_review_schedules_route(
         Query(description="Filter by durable schedule state."),
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ownership_scope: OwnershipScopeQuery = "personal",
 ) -> list[ReviewScheduleRead]:
     """Return durable review schedule records."""
     scoped_learner_id = (
@@ -265,6 +267,7 @@ def list_review_schedules_route(
         ReviewScheduleRead.model_validate(schedule)
         for schedule in list_review_schedules(
             session,
+            scope=ownership_scope,
             learner_id=scoped_learner_id,
             knowledge_node_id=knowledge_node_id,
             schedule_state=schedule_state,
@@ -288,6 +291,7 @@ def list_scheduler_decisions_route(
         Query(description="Filter decisions by emitted reason code."),
     ] = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    ownership_scope: OwnershipScopeQuery = "personal",
 ) -> list[SchedulerDecisionRead]:
     """Return explainable scheduler decisions."""
     scoped_learner_id = (
@@ -299,6 +303,7 @@ def list_scheduler_decisions_route(
         SchedulerDecisionRead.model_validate(decision)
         for decision in list_scheduler_decisions(
             session,
+            scope=ownership_scope,
             learner_id=scoped_learner_id,
             knowledge_node_id=knowledge_node_id,
             reason_code=reason_code,
