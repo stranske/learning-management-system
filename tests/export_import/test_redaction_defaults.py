@@ -888,10 +888,18 @@ def test_authoring_assist_local_only_source_preserves_body_when_export_opts_in(
 
 
 @pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
-@pytest.mark.parametrize("content_mode", ["public-only", "none", "all"])
+@pytest.mark.parametrize(
+    "content_mode",
+    [
+        pytest.param(None, id="default"),
+        "public-only",
+        "none",
+        "all",
+    ],
+)
 @pytest.mark.parametrize("source_visibility", ["public", "local-only"])
 def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
-    db_session: Session, authoring_method: str, source_visibility: str, content_mode: str
+    db_session: Session, authoring_method: str, source_visibility: str, content_mode: str | None
 ) -> None:
     from lms.auth.models import User
     from lms.graphs.models import KnowledgeNode
@@ -951,20 +959,20 @@ def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
     db_session.commit()
     db_session.expunge_all()
 
-    stream = "\n".join(
-        export_jsonl(
-            db_session,
-            include_source_content=content_mode,
-            confirm_all=content_mode == "all",
-        )
-    )
+    export_kwargs: dict[str, str | bool] = {}
+    if content_mode is not None:
+        export_kwargs["include_source_content"] = content_mode
+    if content_mode == "all":
+        export_kwargs["confirm_all"] = True
+    stream = "\n".join(export_jsonl(db_session, **export_kwargs))
     exported_version = next(
         entry["record"]
         for entry in map(json.loads, stream.splitlines())
         if entry["type"] == "PromptVersion"
     )
-    visible = content_mode == "all" or (
-        content_mode == "public-only" and source_visibility == "public"
+    effective_mode = content_mode or "public-only"
+    visible = effective_mode == "all" or (
+        effective_mode == "public-only" and source_visibility == "public"
     )
     assert (sentinel in stream) is visible
     if visible:
