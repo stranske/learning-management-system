@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import cast
 from unittest.mock import patch
 
@@ -210,6 +211,12 @@ def test_proposal_public_source_prompt_version_survives_default_export(db_sessio
     stream = "\n".join(export_jsonl(db_session))
     assert sentinel in stream
     assert sentinel in result.prompt.versions[0].body
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert sentinel in exported_version["body"]
 
 
 def test_proposal_records_audit_event(db_session: Session) -> None:

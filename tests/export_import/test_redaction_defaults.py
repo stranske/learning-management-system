@@ -1067,6 +1067,76 @@ def test_llm_generated_prompt_version_unresolved_source_requires_explicit_opt_in
     assert db_session.get(PromptVersion, "prompt-version-unres").body == sentinel
 
 
+def test_prompt_version_none_mode_skips_source_visibility_lookup(db_session: Session) -> None:
+    """Source-derived prompt bodies redact on 'none' without resolving linked sources."""
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = "SENTINEL_PROMPT_VERSION_NONE_SKIP_LOOKUP_941"
+    user = User(id="user-none", email="n@example.test", username="none", display_name="None")
+    learner = Learner(id="learner-none", user_id=user.id, display_name="None")
+    source = SourceReference(
+        id="source-none",
+        source_type="markdown-file",
+        stable_locator="notes/none.md",
+        content_hash="hash-none",
+        source_visibility="local-only",
+    )
+    node = KnowledgeNode(
+        id="node-none",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-none",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-none",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method="llm-generated",
+        authoring_actor="user:none",
+        llm_model="fake-model",
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-none",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:none",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    with patch.object(db_session, "get", wraps=db_session.get) as session_get:
+        stream = "\n".join(export_jsonl(db_session, include_source_content="none"))
+    assert all(call.args[0] is not SourceReference for call in session_get.call_args_list)
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert sentinel not in stream
+    assert exported_version["body"] == "[redacted: source-derived prompt body]"
+
+
 def test_human_authored_prompt_version_body_not_redacted_for_local_source(
     db_session: Session,
 ) -> None:
