@@ -1,4 +1,7 @@
-"""HTML contract tests for goal-directed practice-next selection."""
+"""HTML contract tests for goal-directed practice-next selection.
+
+<!-- deliberate-break: test=tests/ui/test_practice_next.py::test_blocked_topic_sends_the_learner_to_its_prerequisite test-file=tests/ui/test_practice_next.py break-file=src/lms/scheduling/service.py -->
+"""
 
 from __future__ import annotations
 
@@ -120,6 +123,13 @@ def _seed_prerequisite_goal(session: Session) -> dict[str, str]:
     }
 
 
+def _assert_blocked_prerequisite_practice_page(html: str, ids: dict[str, str]) -> None:
+    assert f'prompt_id={ids["prereq_prompt_id"]}' in html
+    assert f'prompt_id={ids["target_prompt_id"]}' not in html
+    assert "Prerequisite topic" in html
+    assert "Target topic" in html
+
+
 def test_blocked_topic_sends_the_learner_to_its_prerequisite(
     api_client: tuple[TestClient, sessionmaker[Session]],
 ) -> None:
@@ -130,18 +140,14 @@ def test_blocked_topic_sends_the_learner_to_its_prerequisite(
     response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1&goal_id={ids['goal_id']}")
 
     assert response.status_code == 200
-    html = response.text
-    assert f'prompt_id={ids["prereq_prompt_id"]}' in html
-    assert f'prompt_id={ids["target_prompt_id"]}' not in html
-    assert "Prerequisite topic" in html
-    assert "Target topic" in html
+    _assert_blocked_prerequisite_practice_page(response.text, ids)
 
 
 def test_blocked_topic_requires_published_prerequisite_edges(
     api_client: tuple[TestClient, sessionmaker[Session]],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Ignoring prerequisite edges breaks the blocked-topic UI contract (deliberate-break guard)."""
+    """Ignoring prerequisite edges violates the blocked-topic practice-next contract."""
     client, session_factory = api_client
     with session_factory() as session:
         ids = _seed_prerequisite_goal(session)
@@ -153,6 +159,8 @@ def test_blocked_topic_requires_published_prerequisite_edges(
     response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1&goal_id={ids['goal_id']}")
     assert response.status_code == 200
     html = response.text
+    with pytest.raises(AssertionError):
+        _assert_blocked_prerequisite_practice_page(html, ids)
     assert f'prompt_id={ids["target_prompt_id"]}' in html
     assert f'prompt_id={ids["prereq_prompt_id"]}' not in html
 
