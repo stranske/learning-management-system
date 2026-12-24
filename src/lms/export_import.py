@@ -647,9 +647,11 @@ def _model_to_record(
             include_source_content, source_ids, session=session
         ):
             redacted_fields.add("description")
-    if isinstance(row, PromptVersion):
+    if isinstance(row, PromptVersion) and include_source_content != ALL_VALUE:
         prompt = row.prompt if row.prompt is not None else session.get(Prompt, row.prompt_id)
-        if prompt is not None and prompt.authoring_method in {"imported", "llm-generated"}:
+        if prompt is None:
+            redacted_fields.add("body")
+        elif prompt.authoring_method in {"imported", "llm-generated"}:
             source_ids = [reference.id for reference in prompt.source_references]
             if _withhold_source_derived_export_text(
                 include_source_content, source_ids, session=session

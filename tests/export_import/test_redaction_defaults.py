@@ -1248,6 +1248,36 @@ def test_llm_generated_prompt_version_unresolved_source_requires_explicit_opt_in
     assert db_session.get(PromptVersion, "prompt-version-unres").body == sentinel
 
 
+@pytest.mark.parametrize("content_mode", ["default", "none", "all"])
+def test_prompt_version_with_missing_prompt_requires_explicit_opt_in(
+    db_session: Session, content_mode: str
+) -> None:
+    from lms.prompts.models import PromptVersion
+
+    sentinel = "SENTINEL_PROMPT_VERSION_MISSING_PARENT_941"
+    db_session.add(
+        PromptVersion(
+            id="orphaned-version",
+            prompt_id="missing-prompt",
+            version_number=1,
+            body=sentinel,
+            created_by="user:author",
+        )
+    )
+    db_session.commit()
+    db_session.expunge_all()
+
+    options = {} if content_mode == "default" else {"include_source_content": content_mode}
+    lines = list(export_jsonl(db_session, confirm_all=content_mode == "all", **options))
+    expected_body = sentinel if content_mode == "all" else "[redacted: source-derived prompt body]"
+    version = next(
+        entry["record"] for entry in map(json.loads, lines) if entry["type"] == "PromptVersion"
+    )
+
+    assert version["body"] == expected_body
+    assert any(sentinel in line for line in lines) == (content_mode == "all")
+
+
 def test_prompt_version_none_mode_skips_source_visibility_lookup(db_session: Session) -> None:
     """Source-derived prompt bodies redact on 'none' without resolving linked sources."""
     from lms.auth.models import User
