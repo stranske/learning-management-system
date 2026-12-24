@@ -38,7 +38,12 @@ def test_identical_next_actions_collapse_into_a_counted_row() -> None:
     """Thirty identical follow-ups render as one row with a tally, not thirty."""
     actions = [_StubAction(title="Schedule a follow-up review") for _ in range(30)]
 
-    html = ui_api._next_actions_panel(actions, zone=ZoneInfo("UTC"))
+    html = ui_api._next_actions_panel(
+        actions,
+        zone=ZoneInfo("UTC"),
+        learner_id="learner-1",
+        ownership_scope="personal",
+    )
 
     assert html.count("Schedule a follow-up review") == 1
     assert "×30" in html
@@ -51,7 +56,12 @@ def test_distinct_next_actions_are_not_merged() -> None:
         _StubAction(title="Re-read the prerequisite", action_type="prerequisite-remediation"),
     ]
 
-    html = ui_api._next_actions_panel(actions, zone=ZoneInfo("UTC"))
+    html = ui_api._next_actions_panel(
+        actions,
+        zone=ZoneInfo("UTC"),
+        learner_id="learner-1",
+        ownership_scope="personal",
+    )
 
     assert "Schedule a follow-up review" in html
     assert "Re-read the prerequisite" in html

@@ -17,6 +17,7 @@ Author knowledge, goals and prompts → learner starts a question → answers an
 | CF5 | a learner can view progress and mastery and sees node mastery and goal progress | learner dashboard and mastery/progress APIs | correct vs incorrect learners; diff estimates, progress and confidence | PARTIAL |
 | CF6 | a learner can inspect calibration and sees confidence-bucket accuracy and overconfidence verdict | calibration and overview APIs | correct vs incorrect high-confidence learners; inspect JSON and learner pages | PARTIAL |
 | CF7 | a learner can create a capability plan and sees named, prioritized gaps tied to reviews | capability page and targets/estimates/gaps/plans APIs | correct vs incorrect learners; diff scores, gap severity and plan actions | WORKS |
+| CF8 | a learner can practise next for a goal and sees the right prompt now or which earlier topic blocks them | `/app/learner/practice-next` and learner dashboard links | goal with prerequisite edge: unmastered prerequisite links to its prompt and names both topics; after mastery, target prompt; all mastered shows no link | PARTIAL |
 
 ## Known gaps at draft time
 - CF1: author flow requires source references and hand-pasted relationship UUIDs.
