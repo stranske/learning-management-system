@@ -3,7 +3,8 @@
 Deliberate-break verification (2026-12-24): with ``_prerequisite_edges_for_node`` forced to
 return ``[]`` in ``src/lms/scheduling/service.py``,
 ``test_blocked_topic_sends_the_learner_to_its_prerequisite`` fails (page offers the target
-prompt, not the prerequisite). With edge traversal restored, the same test passes.
+prompt, not the prerequisite; pytest exit 1). With edge traversal restored, the same test
+passes (pytest exit 0).
 ``test_blocked_topic_requires_published_prerequisite_edges`` keeps that contract in CI.
 
 <!-- deliberate-break: test=tests/ui/test_practice_next.py::test_blocked_topic_sends_the_learner_to_its_prerequisite test-file=tests/ui/test_practice_next.py break-file=src/lms/scheduling/service.py -->
