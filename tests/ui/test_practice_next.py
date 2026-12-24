@@ -225,6 +225,34 @@ def test_everything_mastered_offers_no_prompt(
     assert "prompt_id=" not in html
 
 
+def test_cannot_read_another_learners_goal(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        ids = _seed_prerequisite_goal(session)
+        session.add(
+            User(
+                id="user-learner-2",
+                username="learner-two",
+                display_name="Learner Two",
+            )
+        )
+        session.add(
+            Learner(
+                id="learner-2",
+                user_id="user-learner-2",
+                display_name="Learner Two",
+            )
+        )
+        session.commit()
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-2&goal_id={ids['goal_id']}")
+
+    assert response.status_code == 404
+    assert "not found" in response.json()["detail"].lower()
+
+
 def test_dashboard_links_to_practice_next(
     api_client: tuple[TestClient, sessionmaker[Session]],
 ) -> None:
