@@ -143,6 +143,19 @@ def test_blocked_topic_sends_the_learner_to_its_prerequisite(
     _assert_blocked_prerequisite_practice_page(response.text, ids)
 
 
+def test_practice_next_without_goal_id_uses_active_goals(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        ids = _seed_prerequisite_goal(session)
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    _assert_blocked_prerequisite_practice_page(response.text, ids)
+
+
 def test_blocked_topic_requires_published_prerequisite_edges(
     api_client: tuple[TestClient, sessionmaker[Session]],
     monkeypatch: pytest.MonkeyPatch,
