@@ -982,6 +982,83 @@ def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
     assert db_session.get(PromptVersion, "prompt-version-pv").body == sentinel
 
 
+@pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
+@pytest.mark.parametrize("source_visibility", ["public", "local-only"])
+def test_prompt_version_default_export_matches_explicit_public_only(
+    db_session: Session, authoring_method: str, source_visibility: str
+) -> None:
+    """Default export uses public-only semantics for source-derived prompt bodies."""
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = f"SENTINEL_DEFAULT_EQUALS_PUBLIC_ONLY_{authoring_method}_{source_visibility}_941"
+    user = User(
+        id=f"user-def-{authoring_method[:3]}",
+        email="def@example.test",
+        username="def",
+        display_name="Def",
+    )
+    learner = Learner(id=f"learner-def-{authoring_method[:3]}", user_id=user.id, display_name="Def")
+    source = SourceReference(
+        id=f"source-def-{source_visibility}",
+        source_type="markdown-file",
+        stable_locator="notes/def.md",
+        content_hash="hash-def",
+        source_visibility=source_visibility,
+    )
+    node = KnowledgeNode(
+        id=f"node-def-{authoring_method[:3]}",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id=f"goal-def-{authoring_method[:3]}",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id=f"prompt-def-{authoring_method[:3]}",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method=authoring_method,
+        authoring_actor="user:def",
+        llm_model="fake-model" if authoring_method == "llm-generated" else None,
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id=f"prompt-version-def-{authoring_method[:3]}",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:def",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    def prompt_version_body(**export_options: str) -> str:
+        stream = export_jsonl(db_session, **export_options)
+        exported = next(
+            entry["record"] for entry in map(json.loads, stream) if entry["type"] == "PromptVersion"
+        )
+        return exported["body"]
+
+    assert prompt_version_body() == prompt_version_body(include_source_content="public-only")
+
+
 @pytest.mark.parametrize("content_mode", ["public-only", "none", "all"])
 def test_llm_generated_prompt_version_unresolved_source_requires_explicit_opt_in(
     db_session: Session, content_mode: str
