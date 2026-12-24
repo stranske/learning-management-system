@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
 import pytest
 from sqlalchemy.orm import Session
 
@@ -294,3 +297,43 @@ def test_nested_prerequisites_offer_deepest_unmastered_prompt(db_session: Sessio
     assert selection.prompt_id == "prompt-deep"
     assert selection.blocked_topic_id == target.id
     assert selection.blocking_topic_id == deep.id
+
+
+def _fake_prerequisite_edge(*, edge_id: str, target_node_id: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=edge_id,
+        target_node_id=target_node_id,
+        edge_type="prerequisite",
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+    )
+
+
+def test_select_next_stops_safely_on_prerequisite_cycle(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Walker must terminate when prerequisite data contains a cycle (defense in depth)."""
+    from lms.scheduling import service as scheduling_service
+
+    ids = _seed_prerequisite_goal(db_session)
+
+    def cyclic_edges(session, *, ownership_scope, source_node_id: str):
+        if source_node_id == ids["target_id"]:
+            return [_fake_prerequisite_edge(edge_id="e-t-p", target_node_id=ids["prereq_id"])]
+        if source_node_id == ids["prereq_id"]:
+            return [_fake_prerequisite_edge(edge_id="e-p-t", target_node_id=ids["target_id"])]
+        return scheduling_service._prerequisite_edges_for_node(
+            session, ownership_scope=ownership_scope, source_node_id=source_node_id
+        )
+
+    monkeypatch.setattr(
+        "lms.scheduling.service._prerequisite_edges_for_node",
+        cyclic_edges,
+    )
+
+    selection = select_next_practice_prompt(
+        db_session, learner_id="learner-1", goal_id=ids["goal_id"]
+    )
+
+    assert selection.prompt_id == ids["prereq_prompt_id"]
+    assert selection.blocked_topic_id == ids["target_id"]
+    assert selection.blocking_topic_id == ids["prereq_id"]
