@@ -333,5 +333,5 @@ def test_dashboard_links_to_practice_next(
 
     assert response.status_code == 200
     html = response.text
-    assert "/app/learner/practice-next" in html
+    assert "/app/learner/practice-next?learner_id=learner-1" in html
     assert "Start or continue an attempt" in html
