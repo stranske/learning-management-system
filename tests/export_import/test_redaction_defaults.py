@@ -1342,3 +1342,121 @@ def test_authoring_assist_public_source_keeps_prompt_version_body_in_default_exp
         if entry["type"] == "PromptVersion"
     )
     assert sentinel in version["body"]
+
+
+def _authoring_assist_echo_proposal(
+    db_session: Session,
+    *,
+    user_suffix: str,
+    source_visibility: str,
+    sentinel: str,
+) -> None:
+    """Run propose_authoring_drafts with a fake provider that echoes ``sentinel``."""
+    from lms.auth.models import User
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+    from lms.sources.repository import create_source_reference
+
+    actor = f"user:author-{user_suffix}"
+    user = User(
+        id=f"user-authoring-{user_suffix}",
+        email=f"a-{user_suffix}@example.test",
+        username=f"author-{user_suffix}",
+        display_name="Author",
+    )
+    db_session.add(user)
+    db_session.flush()
+    node = create_knowledge_node(
+        db_session,
+        title=f"Target concept {user_suffix}",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=actor,
+    )
+    learner = create_learner_for_user(
+        db_session, user_id=user.id, display_name=f"Author {user_suffix}"
+    )
+    goal = create_learning_goal(
+        db_session,
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+    )
+    source = create_source_reference(
+        db_session,
+        source_type="url",
+        stable_locator=f"https://example.test/source-{user_suffix}",
+        content="source excerpt",
+        actor_id=actor,
+        source_visibility=source_visibility,
+    )
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\n{source.stable_locator}"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=source.id,
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        actor_id=actor,
+        draft=draft,
+        learner_id=learner.id,
+    )
+
+
+def test_authoring_assist_mixed_visibility_public_default_private_all_export(
+    db_session: Session,
+) -> None:
+    """Public prompts stay readable by default; local-only bodies require include_source_content=all."""
+    public_sentinel = "SENTINEL_ACCEPTANCE_PUBLIC_PROMPT_941"
+    private_sentinel = "SENTINEL_ACCEPTANCE_PRIVATE_PROMPT_941"
+    _authoring_assist_echo_proposal(
+        db_session, user_suffix="pub", source_visibility="public", sentinel=public_sentinel
+    )
+    _authoring_assist_echo_proposal(
+        db_session, user_suffix="loc", source_visibility="local-only", sentinel=private_sentinel
+    )
+    db_session.commit()
+
+    default_stream = "\n".join(export_jsonl(db_session))
+    default_versions = [
+        entry["record"]
+        for entry in map(json.loads, default_stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    ]
+    assert public_sentinel in default_stream
+    assert private_sentinel not in default_stream
+    bodies = [row["body"] for row in default_versions]
+    assert public_sentinel in bodies[0] or public_sentinel in bodies[1]
+    assert "[redacted: source-derived prompt body]" in bodies
+
+    all_stream = "\n".join(export_jsonl(db_session, include_source_content="all", confirm_all=True))
+    assert public_sentinel in all_stream
+    assert private_sentinel in all_stream
