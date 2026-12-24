@@ -1154,9 +1154,9 @@ def select_next_practice_prompt(
                     blocking_node.title if blocking_node is not None else blocking_id
                 ),
             )
-        prompt_id = _published_prompt_id_for_node(session, target.id)
-        if prompt_id is not None:
-            return PracticePromptSelection(goal_id=goal_id, prompt_id=prompt_id)
+        target_prompt_id = _published_prompt_id_for_node(session, target.id)
+        if target_prompt_id is not None:
+            return PracticePromptSelection(goal_id=goal_id, prompt_id=target_prompt_id)
 
     return PracticePromptSelection(goal_id=goal_id, prompt_id=None)
 
