@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -134,6 +135,26 @@ def test_blocked_topic_sends_the_learner_to_its_prerequisite(
     assert f'prompt_id={ids["target_prompt_id"]}' not in html
     assert "Prerequisite topic" in html
     assert "Target topic" in html
+
+
+def test_blocked_topic_requires_published_prerequisite_edges(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ignoring prerequisite edges breaks the blocked-topic UI contract (deliberate-break guard)."""
+    client, session_factory = api_client
+    with session_factory() as session:
+        ids = _seed_prerequisite_goal(session)
+    monkeypatch.setattr(
+        "lms.scheduling.service._prerequisite_edges_for_node",
+        lambda *args, **kwargs: [],
+    )
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1&goal_id={ids['goal_id']}")
+    assert response.status_code == 200
+    html = response.text
+    assert f'prompt_id={ids["target_prompt_id"]}' in html
+    assert f'prompt_id={ids["prereq_prompt_id"]}' not in html
 
 
 def test_answer_changes_with_the_grade(
