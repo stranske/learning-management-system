@@ -267,6 +267,36 @@ def test_everything_mastered_offers_no_prompt(
     assert "prompt_id=" not in html
 
 
+def test_everything_mastered_without_goal_id_offers_no_prompt(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    from lms.evidence.repository import create_evidence_record
+
+    client, session_factory = api_client
+    with session_factory() as session:
+        ids = _seed_prerequisite_goal(session)
+        goal = session.get(LearningGoal, ids["goal_id"])
+        assert goal is not None
+        for node in goal.target_nodes:
+            for _ in range(6):
+                create_evidence_record(
+                    session,
+                    learner_id="learner-1",
+                    knowledge_node_id=node.id,
+                    knowledge_type="conceptual",
+                    normalized_score=1.0,
+                    correctness=True,
+                )
+        session.commit()
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    html = response.text
+    assert "mastered" in html.lower()
+    assert "prompt_id=" not in html
+
+
 def test_cannot_read_another_learners_goal(
     api_client: tuple[TestClient, sessionmaker[Session]],
 ) -> None:
