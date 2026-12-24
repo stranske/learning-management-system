@@ -246,6 +246,19 @@ def test_default_authoring_assist_bundle_imports_prompt_version_and_source_links
     prompt_id = result.prompt.id
     version_id = result.prompt.versions[0].id
     source_ids = [reference.id for reference in result.prompt.source_references]
+    original_snapshots = sorted(
+        (
+            (
+                snapshot.id,
+                snapshot.prompt_version_id,
+                snapshot.source_reference_id,
+                snapshot.content_hash,
+                snapshot.hash_algorithm,
+            )
+            for snapshot in result.prompt.versions[0].source_snapshots
+        ),
+        key=lambda fields: fields[0],
+    )
 
     bundle = tmp_path / "authoring-default.jsonl"
     bundle.write_text("\n".join(export_jsonl(db_session)) + "\n", encoding="utf-8")
@@ -265,10 +278,25 @@ def test_default_authoring_assist_bundle_imports_prompt_version_and_source_links
             version = destination.get(PromptVersion, version_id)
             assert prompt is not None
             assert version is not None
+            assert version.prompt_id == prompt_id
             assert version.body == "[redacted: source-derived prompt body]"
             assert [reference.id for reference in prompt.source_references] == source_ids
             snapshots = destination.query(PromptVersionSourceSnapshot).all()
             assert snapshots
             assert {snapshot.source_reference_id for snapshot in snapshots} == set(source_ids)
+            imported_snapshots = sorted(
+                (
+                    (
+                        snapshot.id,
+                        snapshot.prompt_version_id,
+                        snapshot.source_reference_id,
+                        snapshot.content_hash,
+                        snapshot.hash_algorithm,
+                    )
+                    for snapshot in snapshots
+                ),
+                key=lambda fields: fields[0],
+            )
+            assert imported_snapshots == original_snapshots
     finally:
         engine.dispose()

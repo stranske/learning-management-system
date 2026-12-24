@@ -983,6 +983,102 @@ def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
 
 
 @pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
+@pytest.mark.parametrize(
+    "source_visibilities",
+    [
+        pytest.param(["public", "local-only"], id="public-then-local-only"),
+        pytest.param(["local-only", "public"], id="local-only-then-public"),
+        pytest.param([], id="no-source-links"),
+    ],
+)
+def test_prompt_version_body_fail_closed_for_mixed_or_missing_sources(
+    db_session: Session, authoring_method: str, source_visibilities: list[str]
+) -> None:
+    """Mixed-visibility or unlinked sources redact by default and under none; all retains."""
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = f"SENTINEL_PV_FAILCLOSED_{authoring_method}_{len(source_visibilities)}_941"
+    user = User(id="user-pvfc", email="pvfc@example.test", username="pvfc", display_name="PVFC")
+    learner = Learner(id="learner-pvfc", user_id=user.id, display_name="PVFC")
+    sources = [
+        SourceReference(
+            id=f"source-pvfc-{index}",
+            source_type="markdown-file",
+            stable_locator=f"notes/pvfc-{index}.md",
+            content_hash=f"hash-pvfc-{index}",
+            source_visibility=visibility,
+        )
+        for index, visibility in enumerate(source_visibilities)
+    ]
+    node = KnowledgeNode(
+        id="node-pvfc",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-pvfc",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-pvfc",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method=authoring_method,
+        authoring_actor="user:pvfc",
+        llm_model="fake-model" if authoring_method == "llm-generated" else None,
+    )
+    prompt.source_references.extend(sources)
+    version = PromptVersion(
+        id="prompt-version-pvfc",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:pvfc",
+    )
+    db_session.add_all([user, learner, *sources, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    for export_kwargs in (
+        {},
+        {"include_source_content": "none"},
+    ):
+        stream = "\n".join(export_jsonl(db_session, **export_kwargs))
+        assert sentinel not in stream
+        exported_version = next(
+            entry["record"]
+            for entry in map(json.loads, stream.splitlines())
+            if entry["type"] == "PromptVersion"
+        )
+        assert exported_version["body"] == "[redacted: source-derived prompt body]"
+
+    stream = "\n".join(export_jsonl(db_session, include_source_content="all", confirm_all=True))
+    assert sentinel in stream
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert exported_version["body"] == sentinel
+    assert db_session.get(PromptVersion, "prompt-version-pvfc").body == sentinel
+
+
+@pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
 @pytest.mark.parametrize("source_visibility", ["public", "local-only"])
 def test_prompt_version_default_export_matches_explicit_public_only(
     db_session: Session, authoring_method: str, source_visibility: str
