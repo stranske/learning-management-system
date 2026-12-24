@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy.orm import Session
 
 from lms.auth.models import User
@@ -121,6 +122,24 @@ def test_select_next_returns_prerequisite_prompt_when_unmastered(db_session: Ses
     assert selection.blocked_topic_title == "Target topic"
     assert selection.blocking_topic_title == "Prerequisite topic"
     assert not selection.all_goal_topics_mastered
+
+
+def test_select_next_ignoring_prerequisite_edges_offers_target_prompt(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards deliberate-break: edge walk must drive blocking, not goal targets alone."""
+    ids = _seed_prerequisite_goal(db_session)
+    monkeypatch.setattr(
+        "lms.scheduling.service._prerequisite_edges_for_node",
+        lambda *args, **kwargs: [],
+    )
+
+    selection = select_next_practice_prompt(
+        db_session, learner_id="learner-1", goal_id=ids["goal_id"]
+    )
+
+    assert selection.prompt_id == ids["target_prompt_id"]
+    assert selection.blocked_topic_id is None
 
 
 def test_select_next_returns_target_when_prerequisite_mastered(db_session: Session) -> None:
