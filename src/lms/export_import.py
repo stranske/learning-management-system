@@ -444,6 +444,7 @@ REDACTED_FIELD_VALUES: dict[tuple[str, str], Any] = {
     ("CapabilityEstimate", "commentary"): "[redacted: inferred capability commentary]",
     ("EvidencePacket", "packet_metadata"): {},
     ("KnowledgeNode", "description"): None,
+    ("PromptVersion", "body"): "[redacted: source-derived prompt body]",
 }
 ALL_VALUE = "all"
 
@@ -595,12 +596,36 @@ def _export_statement(model: type[Any]) -> Any:
         return statement.options(selectinload(LearningGoal.target_nodes))
     if model is Prompt:
         return statement.options(selectinload(Prompt.source_references))
+    if model is PromptVersion:
+        return statement.options(
+            selectinload(PromptVersion.prompt).selectinload(Prompt.source_references)
+        )
     if model is CapabilityTarget:
         return statement.options(
             selectinload(CapabilityTarget.target_nodes),
             selectinload(CapabilityTarget.target_competencies),
         )
     return statement
+
+
+def _withhold_source_derived_export_text(
+    include_source_content: str,
+    source_reference_ids: list[str],
+    *,
+    session: Session,
+) -> bool:
+    """Return True when source-derived text must be redacted for this export mode."""
+    if include_source_content == ALL_VALUE:
+        return False
+    if include_source_content == "none":
+        return True
+    if not source_reference_ids:
+        return True
+    for source_reference_id in source_reference_ids:
+        source = session.get(SourceReference, source_reference_id)
+        if source is None or source.source_visibility != "public":
+            return True
+    return False
 
 
 def _model_to_record(
@@ -616,22 +641,22 @@ def _model_to_record(
         redacted_fields.update(DEFAULT_REDACTED_FIELDS.get(record_type, set()))
     # Imported excerpts and generated descriptions inherit source visibility.
     # Unknown visibility fails closed unless the export explicitly opts into all content.
-    if (
-        isinstance(row, KnowledgeNode)
-        and row.provenance in {"imported", "llm-proposed"}
-        and include_source_content != ALL_VALUE
-    ):
-        if include_source_content == "none":
-            # Withhold source-derived descriptions without looking up their sources.
+    if isinstance(row, KnowledgeNode) and row.provenance in {"imported", "llm-proposed"}:
+        source_ids = [row.source_reference_id] if row.source_reference_id else []
+        if _withhold_source_derived_export_text(
+            include_source_content, source_ids, session=session
+        ):
             redacted_fields.add("description")
-        else:
-            source = (
-                session.get(SourceReference, row.source_reference_id)
-                if row.source_reference_id
-                else None
-            )
-            if source is None or source.source_visibility != "public":
-                redacted_fields.add("description")
+    if isinstance(row, PromptVersion) and include_source_content != ALL_VALUE:
+        prompt = row.prompt if row.prompt is not None else session.get(Prompt, row.prompt_id)
+        if prompt is None:
+            redacted_fields.add("body")
+        elif prompt.authoring_method in {"imported", "llm-generated"}:
+            source_ids = [reference.id for reference in prompt.source_references]
+            if _withhold_source_derived_export_text(
+                include_source_content, source_ids, session=session
+            ):
+                redacted_fields.add("body")
     source_content_fields = set()
     if record_type == "SourceReference" and include_source_content != ALL_VALUE:
         source_content_fields = SOURCE_CONTENT_FIELDS

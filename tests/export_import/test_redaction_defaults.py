@@ -724,3 +724,865 @@ def test_mixed_visibility_round_trip_preserves_only_exported_excerpts(
                 assert (sentinel in restored_stream) is visible
     finally:
         engine.dispose()
+
+
+def _seed_authoring_assist_dependencies(
+    db_session: Session, *, source_visibility: str
+) -> dict[str, str]:
+    from lms.auth.models import User
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.sources.repository import create_source_reference
+
+    user = User(
+        id="user-authoring", email="a@example.test", username="author", display_name="Author"
+    )
+    db_session.add(user)
+    db_session.flush()
+    node = create_knowledge_node(
+        db_session,
+        title="Target concept",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id="user:author",
+    )
+    learner = create_learner_for_user(db_session, user_id=user.id, display_name="Author")
+    goal = create_learning_goal(
+        db_session,
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+    )
+    source = create_source_reference(
+        db_session,
+        source_type="url",
+        stable_locator="https://example.test/private-source",
+        content="local-only source excerpt",
+        actor_id="user:author",
+        source_visibility=source_visibility,
+    )
+    db_session.commit()
+    return {
+        "node_id": node.id,
+        "goal_id": goal.id,
+        "source_id": source.id,
+        "learner_id": learner.id,
+    }
+
+
+@pytest.mark.parametrize(
+    "export_options",
+    [{}, {"include_source_content": "public-only"}, {"include_source_content": "none"}],
+    ids=["default", "public-only", "none"],
+)
+def test_authoring_assist_local_only_source_redacts_prompt_version_body(
+    db_session: Session, export_options: dict[str, str]
+) -> None:
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+
+    sentinel = "SENTINEL_AUTHORING_PRIVATE_PROMPT_BODY_941"
+    ids = _seed_authoring_assist_dependencies(db_session, source_visibility="local-only")
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\nhttps://example.test/private-source"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    result = propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=ids["source_id"],
+        target_node_id=ids["node_id"],
+        learning_goal_id=ids["goal_id"],
+        actor_id="user:author",
+        draft=draft,
+        learner_id=ids["learner_id"],
+    )
+    db_session.commit()
+    assert sentinel in result.prompt.versions[0].body
+    assert sentinel in result.knowledge_node.description
+
+    lines = list(export_jsonl(db_session, **export_options))
+    stream = "\n".join(lines)
+    assert sentinel not in stream
+    records = [json.loads(line) for line in lines]
+    version_rows = [entry["record"] for entry in records if entry["type"] == "PromptVersion"]
+    assert len(version_rows) == 1
+    assert version_rows[0]["body"] == "[redacted: source-derived prompt body]"
+    node_rows = [entry["record"] for entry in records if entry["type"] == "KnowledgeNode"]
+    proposed = next(row for row in node_rows if row["id"] == result.knowledge_node.id)
+    assert proposed["description"] is None
+
+
+def test_authoring_assist_local_only_source_preserves_body_when_export_opts_in(
+    db_session: Session,
+) -> None:
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+
+    sentinel = "SENTINEL_AUTHORING_PRIVATE_OPT_IN_BODY_941"
+    ids = _seed_authoring_assist_dependencies(db_session, source_visibility="local-only")
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\nhttps://example.test/private-source"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=ids["source_id"],
+        target_node_id=ids["node_id"],
+        learning_goal_id=ids["goal_id"],
+        actor_id="user:author",
+        draft=draft,
+        learner_id=ids["learner_id"],
+    )
+    db_session.commit()
+
+    stream = "\n".join(export_jsonl(db_session, include_source_content="all", confirm_all=True))
+    assert sentinel in stream
+    records = [json.loads(line) for line in stream.splitlines()]
+    version = next(entry["record"] for entry in records if entry["type"] == "PromptVersion")
+    assert sentinel in version["body"]
+
+
+@pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
+@pytest.mark.parametrize(
+    "content_mode",
+    [
+        pytest.param(None, id="default"),
+        "public-only",
+        "none",
+        "all",
+    ],
+)
+@pytest.mark.parametrize("source_visibility", ["public", "local-only"])
+def test_llm_generated_prompt_version_body_matches_include_source_content_modes(
+    db_session: Session, authoring_method: str, source_visibility: str, content_mode: str | None
+) -> None:
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = (
+        f"SENTINEL_PROMPT_VERSION_MODE_{authoring_method}_{source_visibility}_{content_mode}_941"
+    )
+    user = User(id="user-pv", email="pv@example.test", username="pv", display_name="PV")
+    learner = Learner(id="learner-pv", user_id=user.id, display_name="PV")
+    source = SourceReference(
+        id="source-pv",
+        source_type="markdown-file",
+        stable_locator="notes/pv.md",
+        content_hash="hash-pv",
+        source_visibility=source_visibility,
+    )
+    node = KnowledgeNode(
+        id="node-pv",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-pv",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-pv",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method=authoring_method,
+        authoring_actor="user:pv",
+        llm_model="fake-model" if authoring_method == "llm-generated" else None,
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-pv",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:pv",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    export_kwargs: dict[str, str | bool] = {}
+    if content_mode is not None:
+        export_kwargs["include_source_content"] = content_mode
+    if content_mode == "all":
+        export_kwargs["confirm_all"] = True
+    stream = "\n".join(export_jsonl(db_session, **export_kwargs))
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    effective_mode = content_mode or "public-only"
+    visible = effective_mode == "all" or (
+        effective_mode == "public-only" and source_visibility == "public"
+    )
+    assert (sentinel in stream) is visible
+    if visible:
+        assert exported_version["body"] == sentinel
+    else:
+        assert exported_version["body"] == "[redacted: source-derived prompt body]"
+    assert db_session.get(PromptVersion, "prompt-version-pv").body == sentinel
+
+
+@pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
+@pytest.mark.parametrize(
+    "source_visibilities",
+    [
+        pytest.param(["public", "local-only"], id="public-then-local-only"),
+        pytest.param(["local-only", "public"], id="local-only-then-public"),
+        pytest.param([], id="no-source-links"),
+    ],
+)
+def test_prompt_version_body_fail_closed_for_mixed_or_missing_sources(
+    db_session: Session, authoring_method: str, source_visibilities: list[str]
+) -> None:
+    """Mixed-visibility or unlinked sources redact by default and under none; all retains."""
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = f"SENTINEL_PV_FAILCLOSED_{authoring_method}_{len(source_visibilities)}_941"
+    user = User(id="user-pvfc", email="pvfc@example.test", username="pvfc", display_name="PVFC")
+    learner = Learner(id="learner-pvfc", user_id=user.id, display_name="PVFC")
+    sources = [
+        SourceReference(
+            id=f"source-pvfc-{index}",
+            source_type="markdown-file",
+            stable_locator=f"notes/pvfc-{index}.md",
+            content_hash=f"hash-pvfc-{index}",
+            source_visibility=visibility,
+        )
+        for index, visibility in enumerate(source_visibilities)
+    ]
+    node = KnowledgeNode(
+        id="node-pvfc",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-pvfc",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-pvfc",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method=authoring_method,
+        authoring_actor="user:pvfc",
+        llm_model="fake-model" if authoring_method == "llm-generated" else None,
+    )
+    prompt.source_references.extend(sources)
+    version = PromptVersion(
+        id="prompt-version-pvfc",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:pvfc",
+    )
+    db_session.add_all([user, learner, *sources, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    for export_kwargs in (
+        {},
+        {"include_source_content": "none"},
+    ):
+        stream = "\n".join(export_jsonl(db_session, **export_kwargs))
+        assert sentinel not in stream
+        exported_version = next(
+            entry["record"]
+            for entry in map(json.loads, stream.splitlines())
+            if entry["type"] == "PromptVersion"
+        )
+        assert exported_version["body"] == "[redacted: source-derived prompt body]"
+
+    stream = "\n".join(export_jsonl(db_session, include_source_content="all", confirm_all=True))
+    assert sentinel in stream
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert exported_version["body"] == sentinel
+    assert db_session.get(PromptVersion, "prompt-version-pvfc").body == sentinel
+
+
+@pytest.mark.parametrize("authoring_method", ["llm-generated", "imported"])
+@pytest.mark.parametrize("source_visibility", ["public", "local-only"])
+def test_prompt_version_default_export_matches_explicit_public_only(
+    db_session: Session, authoring_method: str, source_visibility: str
+) -> None:
+    """Default export uses public-only semantics for source-derived prompt bodies."""
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = f"SENTINEL_DEFAULT_EQUALS_PUBLIC_ONLY_{authoring_method}_{source_visibility}_941"
+    user = User(
+        id=f"user-def-{authoring_method[:3]}",
+        email="def@example.test",
+        username="def",
+        display_name="Def",
+    )
+    learner = Learner(id=f"learner-def-{authoring_method[:3]}", user_id=user.id, display_name="Def")
+    source = SourceReference(
+        id=f"source-def-{source_visibility}",
+        source_type="markdown-file",
+        stable_locator="notes/def.md",
+        content_hash="hash-def",
+        source_visibility=source_visibility,
+    )
+    node = KnowledgeNode(
+        id=f"node-def-{authoring_method[:3]}",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id=f"goal-def-{authoring_method[:3]}",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id=f"prompt-def-{authoring_method[:3]}",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method=authoring_method,
+        authoring_actor="user:def",
+        llm_model="fake-model" if authoring_method == "llm-generated" else None,
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id=f"prompt-version-def-{authoring_method[:3]}",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:def",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    def prompt_version_body(**export_options: str) -> str:
+        stream = export_jsonl(db_session, **export_options)
+        exported = next(
+            entry["record"] for entry in map(json.loads, stream) if entry["type"] == "PromptVersion"
+        )
+        return exported["body"]
+
+    assert prompt_version_body() == prompt_version_body(include_source_content="public-only")
+
+
+@pytest.mark.parametrize("content_mode", ["public-only", "none", "all"])
+def test_llm_generated_prompt_version_unresolved_source_requires_explicit_opt_in(
+    db_session: Session, content_mode: str
+) -> None:
+    """Fail closed when a linked source row is unavailable during export."""
+    from unittest.mock import patch
+
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = "SENTINEL_UNRESOLVED_PROMPT_VERSION_BODY_941"
+    source_id = "missing-source-pv"
+    user = User(id="user-unres", email="u@example.test", username="unres", display_name="U")
+    learner = Learner(id="learner-unres", user_id=user.id, display_name="U")
+    source = SourceReference(
+        id=source_id,
+        source_type="markdown-file",
+        stable_locator="notes/missing.md",
+        content_hash="hash-missing",
+        source_visibility="public",
+    )
+    node = KnowledgeNode(
+        id="node-unres",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-unres",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-unres",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method="llm-generated",
+        authoring_actor="user:unres",
+        llm_model="fake-model",
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-unres",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:unres",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    get_record = db_session.get
+
+    def get_with_missing_source(model, record_id, **kwargs):
+        if model is SourceReference and record_id == source_id:
+            return None
+        return get_record(model, record_id, **kwargs)
+
+    with patch.object(db_session, "get", side_effect=get_with_missing_source):
+        stream = "\n".join(
+            export_jsonl(
+                db_session,
+                include_source_content=content_mode,
+                confirm_all=content_mode == "all",
+            )
+        )
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    visible = content_mode == "all"
+    assert (sentinel in stream) is visible
+    if visible:
+        assert exported_version["body"] == sentinel
+    else:
+        assert exported_version["body"] == "[redacted: source-derived prompt body]"
+    assert db_session.get(PromptVersion, "prompt-version-unres").body == sentinel
+
+
+@pytest.mark.parametrize("content_mode", ["default", "none", "all"])
+def test_prompt_version_with_missing_prompt_requires_explicit_opt_in(
+    db_session: Session, content_mode: str
+) -> None:
+    from lms.prompts.models import PromptVersion
+
+    sentinel = "SENTINEL_PROMPT_VERSION_MISSING_PARENT_941"
+    db_session.add(
+        PromptVersion(
+            id="orphaned-version",
+            prompt_id="missing-prompt",
+            version_number=1,
+            body=sentinel,
+            created_by="user:author",
+        )
+    )
+    db_session.commit()
+    db_session.expunge_all()
+
+    options = {} if content_mode == "default" else {"include_source_content": content_mode}
+    lines = list(export_jsonl(db_session, confirm_all=content_mode == "all", **options))
+    expected_body = sentinel if content_mode == "all" else "[redacted: source-derived prompt body]"
+    version = next(
+        entry["record"] for entry in map(json.loads, lines) if entry["type"] == "PromptVersion"
+    )
+
+    assert version["body"] == expected_body
+    assert any(sentinel in line for line in lines) == (content_mode == "all")
+
+
+def test_prompt_version_none_mode_skips_source_visibility_lookup(db_session: Session) -> None:
+    """Source-derived prompt bodies redact on 'none' without resolving linked sources."""
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = "SENTINEL_PROMPT_VERSION_NONE_SKIP_LOOKUP_941"
+    user = User(id="user-none", email="n@example.test", username="none", display_name="None")
+    learner = Learner(id="learner-none", user_id=user.id, display_name="None")
+    source = SourceReference(
+        id="source-none",
+        source_type="markdown-file",
+        stable_locator="notes/none.md",
+        content_hash="hash-none",
+        source_visibility="local-only",
+    )
+    node = KnowledgeNode(
+        id="node-none",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-none",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-none",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method="llm-generated",
+        authoring_actor="user:none",
+        llm_model="fake-model",
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-none",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:none",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+    db_session.expunge_all()
+
+    with patch.object(db_session, "get", wraps=db_session.get) as session_get:
+        stream = "\n".join(export_jsonl(db_session, include_source_content="none"))
+    assert all(call.args[0] is not SourceReference for call in session_get.call_args_list)
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert sentinel not in stream
+    assert exported_version["body"] == "[redacted: source-derived prompt body]"
+
+
+def test_human_authored_prompt_version_body_not_redacted_for_local_source(
+    db_session: Session,
+) -> None:
+    from lms.auth.models import User
+    from lms.graphs.models import KnowledgeNode
+    from lms.learners.models import Learner, LearningGoal
+    from lms.prompts.models import Prompt, PromptVersion
+
+    sentinel = "SENTINEL_HUMAN_AUTHORED_PROMPT_BODY_941"
+    user = User(id="user-human", email="h@example.test", username="human", display_name="Human")
+    learner = Learner(id="learner-human", user_id=user.id, display_name="Human")
+    source = SourceReference(
+        id="source-human",
+        source_type="markdown-file",
+        stable_locator="notes/human.md",
+        content_hash="hash-human",
+        source_visibility="local-only",
+    )
+    node = KnowledgeNode(
+        id="node-human",
+        title="Node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+        status="published",
+        provenance="manual",
+    )
+    goal = LearningGoal(
+        id="goal-human",
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    goal.target_nodes.append(node)
+    prompt = Prompt(
+        id="prompt-human",
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        status="draft",
+        authoring_method="human-authored",
+        authoring_actor="user:human",
+    )
+    prompt.source_references.append(source)
+    version = PromptVersion(
+        id="prompt-version-human",
+        prompt_id=prompt.id,
+        version_number=1,
+        body=sentinel,
+        created_by="user:human",
+    )
+    db_session.add_all([user, learner, source, node, goal, prompt, version])
+    db_session.commit()
+
+    for options in ({}, {"include_source_content": "none"}):
+        stream = "\n".join(export_jsonl(db_session, **options))
+        exported = next(
+            entry["record"]
+            for entry in map(json.loads, stream.splitlines())
+            if entry["type"] == "PromptVersion"
+        )
+        assert sentinel in stream
+        assert exported["body"] == sentinel
+
+
+def test_authoring_assist_public_source_keeps_prompt_version_body_in_default_export(
+    db_session: Session,
+) -> None:
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+
+    sentinel = "SENTINEL_AUTHORING_PUBLIC_PROMPT_BODY_941"
+    ids = _seed_authoring_assist_dependencies(db_session, source_visibility="public")
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\nhttps://example.test/private-source"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=ids["source_id"],
+        target_node_id=ids["node_id"],
+        learning_goal_id=ids["goal_id"],
+        actor_id="user:author",
+        draft=draft,
+        learner_id=ids["learner_id"],
+    )
+    db_session.commit()
+
+    stream = "\n".join(export_jsonl(db_session))
+    assert sentinel in stream
+    version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert sentinel in version["body"]
+
+
+def _authoring_assist_echo_proposal(
+    db_session: Session,
+    *,
+    user_suffix: str,
+    source_visibility: str,
+    sentinel: str,
+) -> None:
+    """Run propose_authoring_drafts with a fake provider that echoes ``sentinel``."""
+    from lms.auth.models import User
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
+    from lms.llm.budgets import DailyBudgetTracker
+    from lms.llm.client import LLMClient
+    from lms.llm.config import DEFAULT_MODE_MODELS, LLMConfig
+    from lms.llm.providers import FakeProvider
+    from lms.sources.repository import create_source_reference
+
+    actor = f"user:author-{user_suffix}"
+    user = User(
+        id=f"user-authoring-{user_suffix}",
+        email=f"a-{user_suffix}@example.test",
+        username=f"author-{user_suffix}",
+        display_name="Author",
+    )
+    db_session.add(user)
+    db_session.flush()
+    node = create_knowledge_node(
+        db_session,
+        title=f"Target concept {user_suffix}",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=actor,
+    )
+    learner = create_learner_for_user(
+        db_session, user_id=user.id, display_name=f"Author {user_suffix}"
+    )
+    goal = create_learning_goal(
+        db_session,
+        learner_id=learner.id,
+        title="Goal",
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+    )
+    source = create_source_reference(
+        db_session,
+        source_type="url",
+        stable_locator=f"https://example.test/source-{user_suffix}",
+        content="source excerpt",
+        actor_id=actor,
+        source_visibility=source_visibility,
+    )
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: f"{sentinel}\n{source.stable_locator}"
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    draft = ProposalDraft(
+        related_node_title="Derived node",
+        related_node_knowledge_type="conceptual",
+        related_node_description="Supporting detail",
+        prompt_body="Draft prompt input",
+        prompt_knowledge_type="conceptual",
+        prompt_intended_cognitive_action="explain",
+        prompt_demand_level="medium",
+        prompt_expected_answer_form="short-text",
+        edge_type=None,
+    )
+    propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=source.id,
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        actor_id=actor,
+        draft=draft,
+        learner_id=learner.id,
+    )
+
+
+def test_authoring_assist_mixed_visibility_public_default_private_all_export(
+    db_session: Session,
+) -> None:
+    """Public prompts stay readable by default; local-only bodies require include_source_content=all."""
+    public_sentinel = "SENTINEL_ACCEPTANCE_PUBLIC_PROMPT_941"
+    private_sentinel = "SENTINEL_ACCEPTANCE_PRIVATE_PROMPT_941"
+    _authoring_assist_echo_proposal(
+        db_session, user_suffix="pub", source_visibility="public", sentinel=public_sentinel
+    )
+    _authoring_assist_echo_proposal(
+        db_session, user_suffix="loc", source_visibility="local-only", sentinel=private_sentinel
+    )
+    db_session.commit()
+
+    default_stream = "\n".join(export_jsonl(db_session))
+    default_versions = [
+        entry["record"]
+        for entry in map(json.loads, default_stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    ]
+    assert public_sentinel in default_stream
+    assert private_sentinel not in default_stream
+    bodies = [row["body"] for row in default_versions]
+    assert public_sentinel in bodies[0] or public_sentinel in bodies[1]
+    assert "[redacted: source-derived prompt body]" in bodies
+
+    all_stream = "\n".join(export_jsonl(db_session, include_source_content="all", confirm_all=True))
+    assert public_sentinel in all_stream
+    assert private_sentinel in all_stream

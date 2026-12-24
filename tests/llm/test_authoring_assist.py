@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import cast
 from unittest.mock import patch
 
@@ -172,6 +173,50 @@ def test_proposal_persists_provider_text_as_generated_artifacts(db_session: Sess
     assert "Mode: authoring-assist" in generated_body
     assert "https://example.test/spaced-retrieval" in generated_body
     assert result.knowledge_node.description == generated_body
+
+
+def test_proposal_public_source_prompt_version_survives_default_export(db_session: Session) -> None:
+    """LLM-generated prompt bodies tied to public sources remain readable in default exports."""
+    from lms.export_import import export_jsonl
+
+    ids = _seed_proposal_dependencies(db_session)
+    source = db_session.get(SourceReference, ids["source_id"])
+    assert source is not None
+    source.source_visibility = "public"
+    db_session.commit()
+
+    sentinel = "SENTINEL_PUBLIC_AUTHORING_PROMPT_EXPORT_941"
+    provider = FakeProvider(
+        responder=lambda _model, _prompt: (f"{sentinel}\nhttps://example.test/spaced-retrieval")
+    )
+    config = LLMConfig(
+        mode_models={**DEFAULT_MODE_MODELS, "authoring-assist": "fake-authoring-model"},
+        global_daily_cap_micro_usd=1_000_000,
+        default_provider="fake",
+    )
+    budget = DailyBudgetTracker(mode_caps_micro_usd={}, global_cap_micro_usd=1_000_000)
+    client = LLMClient(config=config, providers={"fake": provider}, budget=budget)
+    result = propose_authoring_drafts(
+        db_session,
+        client=client,
+        source_reference_id=ids["source_id"],
+        target_node_id=ids["node_id"],
+        learning_goal_id=ids["goal_id"],
+        actor_id="user:bea",
+        draft=_draft(),
+        learner_id=ids["learner_id"],
+    )
+    db_session.commit()
+
+    stream = "\n".join(export_jsonl(db_session))
+    assert sentinel in stream
+    assert sentinel in result.prompt.versions[0].body
+    exported_version = next(
+        entry["record"]
+        for entry in map(json.loads, stream.splitlines())
+        if entry["type"] == "PromptVersion"
+    )
+    assert sentinel in exported_version["body"]
 
 
 def test_proposal_records_audit_event(db_session: Session) -> None:
