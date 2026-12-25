@@ -13,6 +13,8 @@ passes (pytest exit 0).
 from __future__ import annotations
 
 import re
+from html.parser import HTMLParser
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 from fastapi.testclient import TestClient
@@ -130,7 +132,33 @@ def _seed_prerequisite_goal(session: Session) -> dict[str, str]:
     }
 
 
+class _AnchorCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            href = dict(attrs).get("href")
+            if href:
+                self.hrefs.append(href)
+
+
+def _attempt_prompt_ids(html: str) -> list[str]:
+    """Return the prompt_id of every ``<a>`` that starts an attempt."""
+    collector = _AnchorCollector()
+    collector.feed(html)
+    prompt_ids: list[str] = []
+    for href in collector.hrefs:
+        parsed = urlparse(href)
+        query = parse_qs(parsed.query)
+        if parsed.path == ATTEMPTS_PATH and "prompt_id" in query:
+            prompt_ids.extend(query["prompt_id"])
+    return prompt_ids
+
+
 def _assert_blocked_prerequisite_practice_page(html: str, ids: dict[str, str]) -> None:
+    assert _attempt_prompt_ids(html) == [ids["prereq_prompt_id"]]
     assert f'prompt_id={ids["prereq_prompt_id"]}' in html
     assert f'prompt_id={ids["target_prompt_id"]}' not in html
     assert "Prerequisite topic" in html
@@ -342,3 +370,138 @@ def test_dashboard_links_to_practice_next(
     html = response.text
     assert "/app/learner/practice-next?learner_id=learner-1" in html
     assert "Start or continue an attempt" in html
+
+
+def _seed_learner(session: Session) -> None:
+    if session.get(Learner, "learner-1") is None:
+        session.add(User(id="user-learner-1", username="learner-one", display_name="Learner One"))
+        session.add(Learner(id="learner-1", user_id="user-learner-1", display_name="Learner One"))
+        session.flush()
+
+
+def _seed_goal(
+    session: Session,
+    *,
+    title: str,
+    prompt_id: str | None,
+    status: str = "active",
+    mastered: bool = False,
+) -> str:
+    """Create a one-topic goal, optionally with a published prompt or mastered topic."""
+    from lms.evidence.repository import create_evidence_record
+
+    _seed_learner(session)
+    node = create_knowledge_node(
+        session,
+        title=title,
+        knowledge_type="conceptual",
+        scope="personal",
+        actor_id="author-1",
+        status="published",
+    )
+    goal = create_learning_goal(
+        session,
+        learner_id="learner-1",
+        title=title,
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+        status=status,
+    )
+    if prompt_id is not None:
+        prompt = Prompt(
+            id=prompt_id,
+            target_node_id=node.id,
+            learning_goal_id=goal.id,
+            knowledge_type="conceptual",
+            intended_cognitive_action="explain",
+            demand_level="medium",
+            expected_answer_form="short-text",
+            authoring_method="human-authored",
+            authoring_actor="author-1",
+            source_references=[
+                SourceReference(
+                    id=f"source-{prompt_id}",
+                    source_type="url",
+                    stable_locator="https://example.test/practice-next",
+                    content_hash=f"hash-{prompt_id}",
+                    source_visibility="public",
+                    drift_status="current",
+                )
+            ],
+            versions=[PromptVersion(version_number=1, body=f"Explain {title}.", created_by="a")],
+        )
+        session.add(prompt)
+        session.flush()
+        publish_prompt(session, prompt, reviewing_actor="reviewer-1")
+    if mastered:
+        for _ in range(6):
+            create_evidence_record(
+                session,
+                learner_id="learner-1",
+                knowledge_node_id=node.id,
+                knowledge_type="conceptual",
+                normalized_score=1.0,
+                correctness=True,
+            )
+    session.commit()
+    return goal.id
+
+
+def test_practice_next_without_goal_id_and_no_active_goals(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        _seed_learner(session)
+        session.commit()
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    assert "no active learning goals" in response.text.lower()
+    assert _attempt_prompt_ids(response.text) == []
+
+
+def test_practice_next_without_goal_id_ignores_inactive_goals(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        _seed_goal(session, title="Paused topic", prompt_id="prompt-paused", status="paused")
+        _seed_goal(session, title="Archived topic", prompt_id="prompt-archived", status="archived")
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    assert "no active learning goals" in response.text.lower()
+    assert _attempt_prompt_ids(response.text) == []
+
+
+def test_practice_next_without_goal_id_skips_mastered_first_goal(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        # Goals list newest first, so the mastered goal is considered first.
+        _seed_goal(session, title="Open topic", prompt_id="prompt-open")
+        _seed_goal(session, title="Mastered topic", prompt_id="prompt-mastered", mastered=True)
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    assert _attempt_prompt_ids(response.text) == ["prompt-open"]
+
+
+def test_practice_next_without_goal_id_skips_promptless_first_goal(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        _seed_goal(session, title="Open topic", prompt_id="prompt-open")
+        _seed_goal(session, title="Promptless topic", prompt_id=None)
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    assert _attempt_prompt_ids(response.text) == ["prompt-open"]

@@ -27,7 +27,7 @@ from lms.graphs.models import OWNERSHIP_SCOPES, KnowledgeNode
 from lms.graphs.repository import list_knowledge_edges
 from lms.learners.models import MASTERY_THRESHOLD
 from lms.learners.repository import get_learning_goal
-from lms.mastery.service import mastery_estimates_for_learner
+from lms.mastery.service import mastery_estimates_all_scopes
 from lms.prompts.models import Prompt
 from lms.scheduling import fsrs_engine
 from lms.scheduling.card_state import advance_card_state, get_or_seed_card_state
@@ -1081,6 +1081,7 @@ def seed_new_learning_item(
 
 
 _PREREQUISITE_EDGE_TYPES: tuple[str, ...] = ("key-prerequisite", "prerequisite")
+_PREREQUISITE_EDGE_BATCH_SIZE = 200
 
 
 @dataclass(frozen=True)
@@ -1116,7 +1117,7 @@ def select_next_practice_prompt(
     if goal is None:
         raise ValueError("learning goal not found for this learner")
 
-    estimates = mastery_estimates_for_learner(session, learner_id, scope=goal.ownership_scope)
+    estimates = mastery_estimates_all_scopes(session, learner_id)
     estimate_by_node = {
         str(estimate["knowledge_node_id"]): float(estimate["current_estimate"])
         for estimate in estimates
@@ -1126,6 +1127,8 @@ def select_next_practice_prompt(
         return estimate_by_node.get(node_id, 0.0) >= mastery_threshold
 
     target_nodes = list(goal.target_nodes)
+    if not target_nodes:
+        return PracticePromptSelection(goal_id=goal_id, prompt_id=None)
     unmastered_targets = [node for node in target_nodes if not is_mastered(node.id)]
     if not unmastered_targets:
         return PracticePromptSelection(
@@ -1137,7 +1140,6 @@ def select_next_practice_prompt(
     for target in unmastered_targets:
         blocked = _first_blocking_prerequisite(
             session,
-            ownership_scope=goal.ownership_scope,
             target_node=target,
             is_mastered=is_mastered,
         )
@@ -1175,16 +1177,21 @@ def _prerequisite_edges_for_node(
 ) -> list[Any]:
     edges: list[Any] = []
     for edge_type in _PREREQUISITE_EDGE_TYPES:
-        edges.extend(
-            list_knowledge_edges(
+        offset = 0
+        while True:
+            batch = list_knowledge_edges(
                 session,
                 scope=ownership_scope,
                 edge_type=edge_type,
                 status="published",
                 source_node_id=source_node_id,
-                limit=200,
+                limit=_PREREQUISITE_EDGE_BATCH_SIZE,
+                offset=offset,
             )
-        )
+            edges.extend(batch)
+            if len(batch) < _PREREQUISITE_EDGE_BATCH_SIZE:
+                break
+            offset += len(batch)
     edges.sort(
         key=lambda edge: (
             0 if edge.edge_type == "key-prerequisite" else 1,
@@ -1198,28 +1205,35 @@ def _prerequisite_edges_for_node(
 def _first_blocking_prerequisite(
     session: Session,
     *,
-    ownership_scope: str,
     target_node: KnowledgeNode,
     is_mastered: Callable[[str], bool],
 ) -> tuple[str, str] | None:
     """Return (blocking_node_id, prompt_id) when a prerequisite blocks the target."""
+    # Nodes whose whole prerequisite subgraph was explored without finding a
+    # blocker; shared sub-DAGs (diamonds) are never expanded twice.
+    explored: set[str] = set()
 
-    def walk(current_id: str, visited: frozenset[str]) -> tuple[str, str] | None:
+    def walk(
+        current_id: str, current_scope: str, visited: frozenset[str]
+    ) -> tuple[str, str] | None:
         if current_id in visited:
             return None
         next_visited = frozenset({*visited, current_id})
         for edge in _prerequisite_edges_for_node(
-            session, ownership_scope=ownership_scope, source_node_id=current_id
+            session, ownership_scope=current_scope, source_node_id=current_id
         ):
             prereq_id = edge.target_node_id
+            if prereq_id in next_visited or prereq_id in explored:
+                continue
             if is_mastered(prereq_id):
                 continue
             prompt_id = _published_prompt_id_for_node(session, prereq_id)
             if prompt_id is not None:
                 return prereq_id, prompt_id
-            deeper = walk(prereq_id, next_visited)
+            deeper = walk(prereq_id, edge.target_scope, next_visited)
             if deeper is not None:
                 return deeper
+        explored.add(current_id)
         return None
 
-    return walk(target_node.id, frozenset())
+    return walk(target_node.id, target_node.ownership_scope, frozenset())

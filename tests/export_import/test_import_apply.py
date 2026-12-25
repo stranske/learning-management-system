@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from lms.auth.models import User
-from lms.export_import import export_jsonl, import_jsonl
+from lms.export_import import ExportImportError, export_jsonl, import_jsonl
 from lms.learners.models import Learner
 from lms.prompts.models import Prompt, PromptVersion, PromptVersionSourceSnapshot
 
@@ -54,6 +54,42 @@ def test_apply_writes_after_dry_run_validation_passes(tmp_path: Path, db_session
     assert summary.counts == {"User": 1, "Learner": 1}
     assert db_session.get(User, "user-1") is not None
     assert db_session.get(Learner, "learner-1") is not None
+
+
+@pytest.mark.parametrize("target_node_ids", [None, []])
+def test_import_rejects_learning_goal_without_target_nodes(
+    tmp_path: Path, db_session: Session, target_node_ids: list[str] | None
+) -> None:
+    goal: dict[str, object] = {
+        "id": "goal-1",
+        "learner_id": "learner-1",
+        "title": "Empty goal",
+        "knowledge_type": "conceptual",
+        "ownership_scope": "personal",
+        "status": "active",
+    }
+    if target_node_ids is not None:
+        goal["target_node_ids"] = target_node_ids
+    path = tmp_path / "goal.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "type": "User",
+                "schema_version": 1,
+                "record": {"id": "user-1", "username": "ada", "display_name": "Ada"},
+            },
+            {
+                "type": "Learner",
+                "schema_version": 1,
+                "record": {"id": "learner-1", "user_id": "user-1", "display_name": "Ada"},
+            },
+            {"type": "LearningGoal", "schema_version": 1, "record": goal},
+        ],
+    )
+
+    with pytest.raises(ExportImportError, match="requires at least one target_node_id"):
+        import_jsonl(db_session, path, dry_run=True)
 
 
 def test_apply_accepts_user_without_withheld_pii_fields(
