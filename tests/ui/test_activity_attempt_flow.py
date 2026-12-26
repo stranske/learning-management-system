@@ -546,6 +546,38 @@ def test_self_grade_rejects_invalid_grade(
         assert session.scalars(select(EvidenceRecord)).all() == []
 
 
+def test_invalid_self_grade_after_existing_evidence_shows_error(api_client):
+    client, factory = api_client
+    with factory() as session:
+        _seed_prompt(session, visibility="public", locator="https://example.test/source")
+    client.post(
+        ATTEMPTS_PATH,
+        data={
+            "learner_id": "learner-1",
+            "prompt_id": "prompt-1",
+            "response_text": "My answer",
+            "confidence_rating": "3",
+        },
+    )
+    with factory() as session:
+        attempt_id = session.scalar(select(Attempt.id).where(Attempt.learner_id == "learner-1"))
+    graded = client.post(
+        "/app/learner/attempts/self-grade",
+        data={"learner_id": "learner-1", "attempt_id": attempt_id, "grade": "correct"},
+    )
+    assert graded.status_code == 200
+    assert "validation-error" not in graded.text
+
+    stale = client.post(
+        "/app/learner/attempts/self-grade",
+        data={"learner_id": "learner-1", "attempt_id": attempt_id, "grade": "typo"},
+    )
+    assert stale.status_code == 200
+    assert "Invalid grade. Choose one of: incorrect, partial, correct." in stale.text
+    with factory() as session:
+        assert len(session.scalars(select(EvidenceRecord)).all()) == 1
+
+
 def test_partial_self_grade_sends_hard_to_scheduler(api_client):
     from lms.scheduling.models import ReviewQueueItem
 

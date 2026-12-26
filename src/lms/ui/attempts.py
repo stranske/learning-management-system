@@ -220,19 +220,19 @@ async def self_grade_attempt_route(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Attempt not found for this learner.",
         )
+    grade = _SELF_GRADES.get(form.get("grade", ""))
+    if grade is None:
+        allowed = ", ".join(_SELF_GRADES)
+        return _attempt_feedback_surface(
+            session=session,
+            learner_id=learner_id,
+            prompt_id=attempt.prompt_id,
+            attempt_id=attempt.id,
+            just_submitted=False,
+            error=f"Invalid grade. Choose one of: {allowed}.",
+        )
     existing = evidence_record_for_attempt(session, attempt.id)
     if existing is None:
-        grade = _SELF_GRADES.get(form.get("grade", ""))
-        if grade is None:
-            allowed = ", ".join(_SELF_GRADES)
-            return _attempt_feedback_surface(
-                session=session,
-                learner_id=learner_id,
-                prompt_id=attempt.prompt_id,
-                attempt_id=attempt.id,
-                just_submitted=False,
-                error=f"Invalid grade. Choose one of: {allowed}.",
-            )
         knowledge_node_id = (attempt.task_context or {}).get("target_node_id")
         if knowledge_node_id is None:
             prompt = session.get(Prompt, attempt.prompt_id)
