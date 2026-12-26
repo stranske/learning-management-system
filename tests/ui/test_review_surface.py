@@ -10,7 +10,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from tests.knowledge_nodes import add_knowledge_nodes
 
 from lms.auth.models import utc_now
+from lms.learners.models import Learner
 from lms.scheduling.models import ReviewQueueItem
+from lms.scheduling.service import DEFAULT_DAILY_CAP
+from lms.ui.attempts import _next_review_block
 
 
 def test_review_queue_displays_reason_codes(
@@ -156,3 +159,111 @@ def test_completing_review_returns_to_items_scope(
     assert response.headers["location"] == (
         f"/app/learner/reviews?learner_id=learner-1{expected_suffix}"
     )
+
+
+def test_review_surface_uses_learner_daily_item_cap(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        # Seed >3 ReviewQueueItem rows for learner-1
+        session.add_all(
+            [
+                ReviewQueueItem(
+                    learner_id="learner-1",
+                    knowledge_node_id="node-1",
+                    reason_code="due-review",
+                    reason_explanation="Review item 1",
+                    due_at=utc_now(),
+                    priority=0.4,
+                    decision_log={"rule": "test"},
+                ),
+                ReviewQueueItem(
+                    learner_id="learner-1",
+                    knowledge_node_id="node-2",
+                    reason_code="due-review",
+                    reason_explanation="Review item 2",
+                    due_at=utc_now(),
+                    priority=0.5,
+                    decision_log={"rule": "test"},
+                ),
+                ReviewQueueItem(
+                    learner_id="learner-1",
+                    knowledge_node_id="node-3",
+                    reason_code="due-review",
+                    reason_explanation="Review item 3",
+                    due_at=utc_now(),
+                    priority=0.6,
+                    decision_log={"rule": "test"},
+                ),
+                ReviewQueueItem(
+                    learner_id="learner-1",
+                    knowledge_node_id="node-4",
+                    reason_code="due-review",
+                    reason_explanation="Review item 4",
+                    due_at=utc_now(),
+                    priority=0.7,
+                    decision_log={"rule": "test"},
+                ),
+            ]
+        )
+        add_knowledge_nodes(session, "node-1", "node-2", "node-3", "node-4")
+        # Start learner-1 above the seeded item count so only the budget POST can set 3.
+        learner = session.get(Learner, "learner-1")
+        if learner is None:
+            learner = Learner(id="learner-1", user_id="user-1", display_name="Test Learner")
+            session.add(learner)
+        learner.daily_item_cap = 10
+        session.commit()
+
+    # POST to update budget with daily_item_cap=3
+    budget_response = client.post(
+        "/app/learner/maintenance/budget?learner_id=learner-1",
+        data={"daily_item_cap": "3"},
+        follow_redirects=False,
+    )
+    assert budget_response.status_code == 303, budget_response.text
+
+    # GET /app/learner/reviews without daily_cap query param
+    response = client.get("/app/learner/reviews?learner_id=learner-1")
+
+    assert response.status_code == 200
+    html = response.text
+    primary_queue = html.split('<h2 id="queue-heading">', 1)[1].split("</ul>", 1)[0]
+    assert primary_queue.count("<li class='queue-item'>") == 3
+    assert "queue-item empty" not in primary_queue
+    assert "Returned: <strong>3</strong>" in html
+    # Assert Daily cap: <strong>3</strong> in HTML
+    assert "Daily cap: <strong>3</strong>" in html
+
+
+def test_next_review_block_uses_learner_daily_item_cap(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    _client, session_factory = api_client
+    with session_factory() as session:
+        learner = session.get(Learner, "learner-1")
+        if learner is None:
+            learner = Learner(id="learner-1", user_id="user-1", display_name="Test Learner")
+            session.add(learner)
+        learner.daily_item_cap = 3
+        session.commit()
+
+        block = _next_review_block(session, learner_id="learner-1", ownership_scope="personal")
+
+    assert "next-review empty" in block
+    assert "showing up to 3 today" in block
+
+
+def test_next_review_block_falls_back_to_default_cap_for_missing_learner(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    _client, session_factory = api_client
+    with session_factory() as session:
+        assert session.get(Learner, "no-such-learner") is None
+
+        block = _next_review_block(
+            session, learner_id="no-such-learner", ownership_scope="personal"
+        )
+
+    assert f"showing up to {DEFAULT_DAILY_CAP} today" in block

@@ -33,6 +33,7 @@ from lms.feedback.models import RubricScore
 from lms.feedback.repository import list_feedback_actions, list_feedback_records
 from lms.graphs.models import KnowledgeNode
 from lms.learners.identity import CurrentUserDep, LearnerIdDep, resolve_learner_id
+from lms.learners.models import Learner
 from lms.learners.repository import get_learning_goal, list_learning_goals_for_learner
 from lms.prompts.models import Prompt
 from lms.scheduling.schemas import OwnershipScope
@@ -557,11 +558,13 @@ def _next_review_block(
     ownership_scope: OwnershipScope,
     knowledge_node_id: str | None = None,
 ) -> str:
+    learner = session.get(Learner, learner_id)
+    daily_cap = learner.daily_item_cap if learner is not None else DEFAULT_DAILY_CAP
     overview = get_review_queue_overview(
         session,
         learner_id=learner_id,
         scope=ownership_scope,
-        settings=SchedulerSettings(daily_cap=DEFAULT_DAILY_CAP),
+        settings=SchedulerSettings(daily_cap=daily_cap),
     )
     if not overview.items:
         return f"<p class='next-review empty'>{escape(overview.backlog_note)}</p>"
