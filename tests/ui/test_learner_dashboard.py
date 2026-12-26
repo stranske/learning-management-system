@@ -88,7 +88,7 @@ def test_dashboard_shows_next_actions_reviews_and_recent_evidence(
     assert "exponential retention decay (30-day half-life)" in html
     assert "evidence count 1" in html
     # Links into attempt flow and review queue
-    assert 'href="/learn"' in html
+    assert "/app/learner/practice-next" in html
     assert 'href="/app/learner/review"' in html
     # Shared shell + mobile viewport (M6-001)
     assert 'name="viewport"' in html

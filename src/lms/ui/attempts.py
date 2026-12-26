@@ -33,12 +33,15 @@ from lms.feedback.models import RubricScore
 from lms.feedback.repository import list_feedback_actions, list_feedback_records
 from lms.graphs.models import KnowledgeNode
 from lms.learners.identity import CurrentUserDep, LearnerIdDep, resolve_learner_id
+from lms.learners.repository import get_learning_goal, list_learning_goals_for_learner
 from lms.prompts.models import Prompt
 from lms.scheduling.schemas import OwnershipScope
 from lms.scheduling.service import (
     DEFAULT_DAILY_CAP,
+    PracticePromptSelection,
     SchedulerSettings,
     get_review_queue_overview,
+    select_next_practice_prompt,
 )
 from lms.ui.forms import FormValueError, optional_int
 from lms.ui.shell import empty_state, render_page
@@ -49,6 +52,7 @@ SessionDep = Annotated[Session, Depends(get_session)]
 ATTEMPTS_PATH = "/app/learner/attempts"
 FEEDBACK_PATH = "/app/learner/attempts/feedback"
 SELF_GRADE_PATH = "/app/learner/attempts/self-grade"
+PRACTICE_NEXT_PATH = "/app/learner/practice-next"
 
 # Learner self-grading (LMS-R2): the UI needs a scoring step a solo learner
 # can complete, or attempts stall at "Awaiting scoring" forever. Grades map
@@ -59,6 +63,61 @@ _SELF_GRADES: dict[str, dict[str, object]] = {
     "partial": {"correctness": None, "normalized_score": 0.7, "scoring_method": "partial-credit"},
     "correct": {"correctness": True, "normalized_score": 1.0, "scoring_method": "binary"},
 }
+
+
+@router.get(PRACTICE_NEXT_PATH, response_class=HTMLResponse)
+def practice_next_route(
+    session: SessionDep,
+    learner_id: LearnerIdDep,
+    goal_id: Annotated[str | None, Query(min_length=1, max_length=36)] = None,
+) -> str:
+    """Return the next practice prompt for a goal, or name a blocking prerequisite."""
+    if (
+        goal_id is not None
+        and get_learning_goal(session, learner_id=learner_id, goal_id=goal_id) is None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learning goal not found for this learner.",
+        )
+    if goal_id is not None:
+        selection = select_next_practice_prompt(session, learner_id=learner_id, goal_id=goal_id)
+        return _practice_next_surface(session, learner_id=learner_id, selection=selection)
+
+    active_goals = list_learning_goals_for_learner(session, learner_id=learner_id, status="active")
+    if not active_goals:
+        return _practice_next_surface(
+            session,
+            learner_id=learner_id,
+            selection=None,
+            notice="You have no active learning goals yet.",
+        )
+
+    mastered_only = True
+    for goal in active_goals:
+        selection = select_next_practice_prompt(session, learner_id=learner_id, goal_id=goal.id)
+        if selection.all_goal_topics_mastered:
+            continue
+        mastered_only = False
+        if selection.prompt_id is not None:
+            return _practice_next_surface(session, learner_id=learner_id, selection=selection)
+
+    if mastered_only:
+        return _practice_next_surface(
+            session,
+            learner_id=learner_id,
+            selection=PracticePromptSelection(
+                goal_id=active_goals[0].id,
+                prompt_id=None,
+                all_goal_topics_mastered=True,
+            ),
+        )
+    return _practice_next_surface(
+        session,
+        learner_id=learner_id,
+        selection=PracticePromptSelection(goal_id=active_goals[0].id, prompt_id=None),
+        notice="No published practice prompts are available for your active goals yet.",
+    )
 
 
 @router.get(ATTEMPTS_PATH, response_class=HTMLResponse)
@@ -616,6 +675,57 @@ def _correctness_label(correct: bool) -> str:
 
 def _elapsed_label(value: int | None) -> str:
     return "not recorded" if value is None else f"{value}s"
+
+
+def _practice_next_surface(
+    session: Session,
+    *,
+    learner_id: str,
+    selection: PracticePromptSelection | None,
+    notice: str | None = None,
+) -> str:
+    sections: list[str] = []
+    if notice:
+        sections.append(f"<p class='notice'>{escape(notice)}</p>")
+
+    if selection is None:
+        body = (
+            "".join(sections)
+            if sections
+            else empty_state(
+                "No practice selected",
+                "Add an active learning goal to see what to practise next.",
+            )
+        )
+        return render_page("Practice next", body, active_path="/app/learner")
+
+    if selection.all_goal_topics_mastered:
+        sections.append(
+            "<p>Everything in this goal is mastered. There is no prompt to practise right now.</p>"
+        )
+        body = "".join(sections)
+        return render_page("Practice next", body, active_path="/app/learner")
+
+    if selection.prompt_id is None:
+        sections.append(
+            "<p>No published practice prompt is available for the next topic in this goal.</p>"
+        )
+        body = "".join(sections)
+        return render_page("Practice next", body, active_path="/app/learner")
+
+    attempt_href = (
+        f"{ATTEMPTS_PATH}?learner_id={quote_plus(learner_id)}"
+        f"&prompt_id={quote_plus(selection.prompt_id)}"
+    )
+    if selection.blocked_topic_title and selection.blocking_topic_title:
+        sections.append(
+            "<p>"
+            f"<strong>{escape(selection.blocked_topic_title)}</strong> is blocked until you "
+            f"practise <strong>{escape(selection.blocking_topic_title)}</strong>."
+            "</p>"
+        )
+    sections.append(f'<p><a href="{attempt_href}">Start this practice prompt</a></p>')
+    return render_page("Practice next", "".join(sections), active_path="/app/learner")
 
 
 def _read_form(body: str) -> dict[str, str]:

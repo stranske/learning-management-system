@@ -11,6 +11,8 @@ Excluded evidence returns a non-FSRS receipt without seeding or advancing a card
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import median
@@ -22,6 +24,10 @@ from sqlalchemy.orm import Session
 from lms.auth.models import utc_now
 from lms.evidence.models import Attempt, EvidenceRecord
 from lms.graphs.models import OWNERSHIP_SCOPES, KnowledgeNode
+from lms.graphs.repository import list_knowledge_edges
+from lms.learners.models import MASTERY_THRESHOLD
+from lms.learners.repository import get_learning_goal
+from lms.mastery.service import mastery_estimates_all_scopes
 from lms.prompts.models import Prompt
 from lms.scheduling import fsrs_engine
 from lms.scheduling.card_state import advance_card_state, get_or_seed_card_state
@@ -1072,3 +1078,162 @@ def seed_new_learning_item(
         support_level=None,
     )
     return item
+
+
+_PREREQUISITE_EDGE_TYPES: tuple[str, ...] = ("key-prerequisite", "prerequisite")
+_PREREQUISITE_EDGE_BATCH_SIZE = 200
+
+
+@dataclass(frozen=True)
+class PracticePromptSelection:
+    """Next practice prompt for one goal, optionally blocked by a prerequisite."""
+
+    goal_id: str
+    prompt_id: str | None
+    blocked_topic_id: str | None = None
+    blocked_topic_title: str | None = None
+    blocking_topic_id: str | None = None
+    blocking_topic_title: str | None = None
+    all_goal_topics_mastered: bool = False
+
+
+def select_next_practice_prompt(
+    session: Session,
+    *,
+    learner_id: str,
+    goal_id: str,
+    mastery_threshold: float = MASTERY_THRESHOLD,
+) -> PracticePromptSelection:
+    """Pick the next published prompt for an unmastered goal target.
+
+    For each target node below ``mastery_threshold``, walk published
+    prerequisite edges (source has the prerequisite, target is the prerequisite)
+    and return the first unmastered prerequisite that has a published prompt.
+    When nothing blocks the target, return that target's own published prompt.
+    """
+    if not math.isfinite(mastery_threshold) or not 0.0 <= mastery_threshold <= 1.0:
+        raise ValueError("mastery_threshold must be a finite float between 0.0 and 1.0 (inclusive)")
+    goal = get_learning_goal(session, learner_id=learner_id, goal_id=goal_id)
+    if goal is None:
+        raise ValueError("learning goal not found for this learner")
+
+    estimates = mastery_estimates_all_scopes(session, learner_id)
+    estimate_by_node = {
+        str(estimate["knowledge_node_id"]): float(estimate["current_estimate"])
+        for estimate in estimates
+    }
+
+    def is_mastered(node_id: str) -> bool:
+        return estimate_by_node.get(node_id, 0.0) >= mastery_threshold
+
+    target_nodes = list(goal.target_nodes)
+    if not target_nodes:
+        return PracticePromptSelection(goal_id=goal_id, prompt_id=None)
+    unmastered_targets = [node for node in target_nodes if not is_mastered(node.id)]
+    if not unmastered_targets:
+        return PracticePromptSelection(
+            goal_id=goal_id,
+            prompt_id=None,
+            all_goal_topics_mastered=True,
+        )
+
+    for target in unmastered_targets:
+        blocked = _first_blocking_prerequisite(
+            session,
+            target_node=target,
+            is_mastered=is_mastered,
+        )
+        if blocked is not None:
+            blocking_id, prompt_id = blocked
+            blocking_node = session.get(KnowledgeNode, blocking_id)
+            return PracticePromptSelection(
+                goal_id=goal_id,
+                prompt_id=prompt_id,
+                blocked_topic_id=target.id,
+                blocked_topic_title=target.title,
+                blocking_topic_id=blocking_id,
+                blocking_topic_title=(
+                    blocking_node.title if blocking_node is not None else blocking_id
+                ),
+            )
+        target_prompt_id = _published_prompt_id_for_node(session, target.id)
+        if target_prompt_id is not None:
+            return PracticePromptSelection(goal_id=goal_id, prompt_id=target_prompt_id)
+
+    return PracticePromptSelection(goal_id=goal_id, prompt_id=None)
+
+
+def _published_prompt_id_for_node(session: Session, knowledge_node_id: str) -> str | None:
+    return session.scalar(
+        select(Prompt.id)
+        .where(Prompt.target_node_id == knowledge_node_id, Prompt.status == "published")
+        .order_by(Prompt.created_at.asc(), Prompt.id)
+        .limit(1)
+    )
+
+
+def _prerequisite_edges_for_node(
+    session: Session, *, ownership_scope: str, source_node_id: str
+) -> list[Any]:
+    edges: list[Any] = []
+    for edge_type in _PREREQUISITE_EDGE_TYPES:
+        offset = 0
+        while True:
+            batch = list_knowledge_edges(
+                session,
+                scope=ownership_scope,
+                edge_type=edge_type,
+                status="published",
+                source_node_id=source_node_id,
+                limit=_PREREQUISITE_EDGE_BATCH_SIZE,
+                offset=offset,
+            )
+            edges.extend(batch)
+            if len(batch) < _PREREQUISITE_EDGE_BATCH_SIZE:
+                break
+            offset += len(batch)
+    edges.sort(
+        key=lambda edge: (
+            0 if edge.edge_type == "key-prerequisite" else 1,
+            edge.created_at,
+            edge.id,
+        )
+    )
+    return edges
+
+
+def _first_blocking_prerequisite(
+    session: Session,
+    *,
+    target_node: KnowledgeNode,
+    is_mastered: Callable[[str], bool],
+) -> tuple[str, str] | None:
+    """Return (blocking_node_id, prompt_id) when a prerequisite blocks the target."""
+    # Nodes whose whole prerequisite subgraph was explored without finding a
+    # blocker; shared sub-DAGs (diamonds) are never expanded twice.
+    explored: set[str] = set()
+
+    def walk(
+        current_id: str, current_scope: str, visited: frozenset[str]
+    ) -> tuple[str, str] | None:
+        if current_id in visited:
+            return None
+        next_visited = frozenset({*visited, current_id})
+        for edge in _prerequisite_edges_for_node(
+            session, ownership_scope=current_scope, source_node_id=current_id
+        ):
+            prereq_id = edge.target_node_id
+            if prereq_id in next_visited or prereq_id in explored:
+                continue
+            if is_mastered(prereq_id):
+                continue
+            prompt_id = _published_prompt_id_for_node(session, prereq_id)
+            if prompt_id is not None:
+                return prereq_id, prompt_id
+            deeper = walk(prereq_id, edge.target_scope, next_visited)
+            if deeper is not None:
+                return deeper
+        explored.add(current_id)
+        return None
+
+    return walk(target_node.id, target_node.ownership_scope, frozenset())

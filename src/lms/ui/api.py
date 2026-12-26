@@ -1169,7 +1169,12 @@ def _dashboard_surface(
           {_onboarding_panel(goals=goals, evidence=evidence, review=review)}
           {_dashboard_quick_links(learner_id=learner_id, ownership_scope=ownership_scope)}
           <div class="dashboard-grid">
-            {_next_actions_panel(actions, zone=zone)}
+            {_next_actions_panel(
+                actions,
+                zone=zone,
+                learner_id=learner_id,
+                ownership_scope=ownership_scope,
+            )}
             {_reviews_panel(review, titles=titles, zone=zone)}
             {_recent_evidence_panel(evidence, titles=titles, zone=zone)}
             {_goals_panel(goals, goal_progress)}
@@ -1216,11 +1221,17 @@ def _learner_scope_query(learner_id: str, ownership_scope: OwnershipScope) -> st
     return query
 
 
+def _practice_next_href(*, learner_id: str, ownership_scope: OwnershipScope) -> str:
+    query = _learner_scope_query(learner_id, ownership_scope)
+    return f"/app/learner/practice-next?{query}"
+
+
 def _dashboard_quick_links(*, learner_id: str, ownership_scope: OwnershipScope) -> str:
     learner_query = _learner_scope_query(learner_id, ownership_scope)
+    practice_next = _practice_next_href(learner_id=learner_id, ownership_scope=ownership_scope)
     return (
         '<nav class="dashboard-links" aria-label="Dashboard quick links"><ul>'
-        '<li><a href="/learn">Start or continue an attempt</a></li>'
+        f'<li><a href="{practice_next}">Start or continue an attempt</a></li>'
         '<li><a href="/app/learner/review">Open the review queue</a></li>'
         '<li><a href="/app/learner/maintenance">Keep knowledge reachable</a></li>'
         f'<li><a href="/app/learner/calibration?{learner_query}">'
@@ -1240,7 +1251,13 @@ def _panel(*, panel_id: str, heading: str, intro: str, body: str) -> str:
     )
 
 
-def _next_actions_panel(actions: Sequence[FeedbackAction], *, zone: ZoneInfo) -> str:
+def _next_actions_panel(
+    actions: Sequence[FeedbackAction],
+    *,
+    zone: ZoneInfo,
+    learner_id: str,
+    ownership_scope: OwnershipScope,
+) -> str:
     if not actions:
         return _panel(
             panel_id="next-actions",
@@ -1281,7 +1298,10 @@ def _next_actions_panel(actions: Sequence[FeedbackAction], *, zone: ZoneInfo) ->
     return _panel(
         panel_id="next-actions",
         heading="Next actions",
-        intro='<a href="/learn">Start or continue an attempt</a>',
+        intro=(
+            f'<a href="{_practice_next_href(learner_id=learner_id, ownership_scope=ownership_scope)}">'
+            "Start or continue an attempt</a>"
+        ),
         body=f'<ul class="panel-list">{"".join(items)}</ul>',
     )
 

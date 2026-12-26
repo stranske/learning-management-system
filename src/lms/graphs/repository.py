@@ -476,6 +476,7 @@ def list_knowledge_edges(
     source_node_id: str | None = None,
     target_node_id: str | None = None,
     limit: int = 100,
+    offset: int = 0,
 ) -> Sequence[KnowledgeEdge]:
     """List edges anchored on one source-side ownership scope."""
     _require_scope(scope)
@@ -490,7 +491,11 @@ def list_knowledge_edges(
         statement = statement.where(KnowledgeEdge.source_node_id == source_node_id)
     if target_node_id is not None:
         statement = statement.where(KnowledgeEdge.target_node_id == target_node_id)
-    statement = statement.order_by(KnowledgeEdge.created_at.desc(), KnowledgeEdge.id).limit(limit)
+    statement = (
+        statement.order_by(KnowledgeEdge.created_at.desc(), KnowledgeEdge.id)
+        .offset(offset)
+        .limit(limit)
+    )
     return list(session.scalars(statement))
 
 
