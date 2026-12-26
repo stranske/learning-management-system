@@ -224,12 +224,14 @@ async def self_grade_attempt_route(
     if existing is None:
         grade = _SELF_GRADES.get(form.get("grade", ""))
         if grade is None:
+            allowed = ", ".join(_SELF_GRADES)
             return _attempt_feedback_surface(
                 session=session,
                 learner_id=learner_id,
                 prompt_id=attempt.prompt_id,
                 attempt_id=attempt.id,
                 just_submitted=False,
+                error=f"Invalid grade. Choose one of: {allowed}.",
             )
         knowledge_node_id = (attempt.task_context or {}).get("target_node_id")
         if knowledge_node_id is None:
@@ -402,6 +404,7 @@ def _attempt_feedback_surface(
     prompt_id: str | None,
     attempt_id: str | None,
     just_submitted: bool,
+    error: str | None = None,
 ) -> str:
     attempt = _resolve_attempt(
         session, learner_id=learner_id, prompt_id=prompt_id, attempt_id=attempt_id
@@ -422,6 +425,7 @@ def _attempt_feedback_surface(
         learner_id=learner_id,
         eyebrow=eyebrow,
         body=f"""
+        {_error_notice(error)}
         <section aria-labelledby="attempt-heading">
           <h2 id="attempt-heading">Your attempt</h2>
           <p class="attempt-response">{escape(attempt.response_text)}</p>
