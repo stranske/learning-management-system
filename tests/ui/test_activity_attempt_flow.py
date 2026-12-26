@@ -450,9 +450,22 @@ def _seed_prompt(
     locator: str,
     status: str = "published",
     prompt_id: str = "prompt-1",
+    node_id: str = "node-1",
 ) -> None:
+    node = session.get(KnowledgeNode, node_id)
+    if node is None:
+        node = KnowledgeNode(
+            id=node_id,
+            title="Test Node",
+            knowledge_type="conceptual",
+            ownership_scope="personal",
+            status="published",
+        )
+        session.add(node)
+        session.flush()
+    source_id = "source-1" if node_id == "node-1" else f"source-{node_id}"
     source = SourceReference(
-        id="source-1",
+        id=source_id,
         source_type="markdown-file",
         stable_locator=locator,
         passage_range="L1-L4",
@@ -461,39 +474,44 @@ def _seed_prompt(
         drift_status="current",
     )
     published = status == "published"
-    prompt = Prompt(
-        id=prompt_id,
-        target_node_id="node-1",
-        learning_goal_id="goal-1",
-        knowledge_type="conceptual",
-        intended_cognitive_action="explain",
-        demand_level="medium",
-        expected_answer_form="short-text",
-        status=status,
-        authoring_method="human-authored",
-        authoring_actor="author-1",
-        reviewing_actor="reviewer-1" if published else None,
-        approval_timestamp=utc_now() if published else None,
-        source_references=[source],
-    )
-    prompt.versions.append(
-        PromptVersion(version_number=1, body="Explain the retrieval practice idea.", created_by="a")
-    )
-    session.add(prompt)
+    prompt = session.get(Prompt, prompt_id)
+    if prompt is None:
+        prompt = Prompt(
+            id=prompt_id,
+            target_node_id=node_id,
+            learning_goal_id="goal-1",
+            knowledge_type="conceptual",
+            intended_cognitive_action="explain",
+            demand_level="medium",
+            expected_answer_form="short-text",
+            status=status,
+            authoring_method="human-authored",
+            authoring_actor="author-1",
+            reviewing_actor="reviewer-1" if published else None,
+            approval_timestamp=utc_now() if published else None,
+            source_references=[source],
+        )
+        prompt.versions.append(
+            PromptVersion(
+                version_number=1, body="Explain the retrieval practice idea.", created_by="a"
+            )
+        )
+        session.add(prompt)
     session.commit()
 
 
 def _seed_rubric(session: Session) -> tuple[str, str]:
-    session.add(
-        KnowledgeNode(
+    node = session.get(KnowledgeNode, "node-1")
+    if node is None:
+        node = KnowledgeNode(
             id="node-1",
             title="Retrieval practice",
             knowledge_type="conceptual",
             ownership_scope="personal",
             status="published",
         )
-    )
-    session.flush()
+        session.add(node)
+        session.flush()
     rubric = create_rubric(
         session,
         title="Explanation rubric",
@@ -604,3 +622,68 @@ def test_feedback_next_review_uses_prompt_scope(
 
     assert seen == ["institutional"]
     assert "nothing due" in html
+
+
+def test_feedback_next_review_shows_practiced_node(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    from datetime import timedelta
+
+    from lms.auth.models import utc_now
+    from lms.scheduling.repository import create_review_queue_item
+
+    client, session_factory = api_client
+
+    with session_factory() as session:
+        _seed_prompt(
+            session,
+            visibility="public",
+            locator="https://example.test/source1",
+            prompt_id="prompt-1",
+        )
+        _seed_prompt(
+            session,
+            visibility="public",
+            locator="https://example.test/source2",
+            prompt_id="prompt-2",
+            node_id="node-2",
+        )
+        session.commit()
+
+    with session_factory() as session:
+        now = utc_now()
+        create_review_queue_item(
+            session,
+            learner_id="learner-1",
+            knowledge_node_id="node-1",
+            reason_code="due-review",
+            reason_explanation="First node review",
+            due_at=now + timedelta(days=1),
+            decision_log={"test": True},
+        )
+        create_review_queue_item(
+            session,
+            learner_id="learner-1",
+            knowledge_node_id="node-2",
+            reason_code="due-review",
+            reason_explanation="Second node review",
+            due_at=now + timedelta(days=2),
+            decision_log={"test": True},
+        )
+        session.commit()
+
+    response = client.post(
+        ATTEMPTS_PATH,
+        data={
+            "learner_id": "learner-1",
+            "prompt_id": "prompt-2",
+            "response_text": "Answer for node 2",
+            "confidence_rating": "3",
+        },
+    )
+
+    assert response.status_code == 200
+    html = response.text
+    assert "<h1>Feedback</h1>" in html
+    assert "Next review" in html
+    assert "node node-2" in html
