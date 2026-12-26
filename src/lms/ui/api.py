@@ -339,7 +339,7 @@ async def submit_learn_attempt_route(
 def learner_reviews_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
-    daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the canonical learner review route."""
@@ -355,7 +355,7 @@ def learner_reviews_app_route(
 def learner_review_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
-    daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy learner review route for compatibility."""
@@ -371,7 +371,7 @@ def learner_review_app_route(
 def review_surface_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
-    daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy Review route for compatibility."""
@@ -437,14 +437,18 @@ async def complete_review_from_ui_route(
 
 
 def _review_surface(
-    *, session: Session, learner_id: str, daily_cap: int, ownership_scope: OwnershipScope
+    *, session: Session, learner_id: str, daily_cap: int | None, ownership_scope: OwnershipScope
 ) -> str:
     """Return a mobile-friendly Review surface with scheduler reason codes."""
+    effective_cap = daily_cap
+    if effective_cap is None:
+        learner = session.get(Learner, learner_id)
+        effective_cap = learner.daily_item_cap if learner is not None else DEFAULT_DAILY_CAP
     overview = get_review_queue_overview(
         session,
         learner_id=learner_id,
         scope=ownership_scope,
-        settings=SchedulerSettings(daily_cap=daily_cap),
+        settings=SchedulerSettings(daily_cap=effective_cap),
     )
     schedules = list_review_schedules(
         session, scope=ownership_scope, learner_id=learner_id, limit=50
