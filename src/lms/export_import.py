@@ -766,10 +766,6 @@ def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> Non
             values = record.get(key, [])
             if not isinstance(values, list):
                 raise ExportImportError(f"{record_type}:{record['id']} {key} must be a list")
-            if record_type == "LearningGoal" and key == "target_node_ids" and not values:
-                raise ExportImportError(
-                    f"LearningGoal:{record['id']} requires at least one target_node_id"
-                )
             dependency_type = _relationship_dependency_type(key)
             for dependency_id in values:
                 if not isinstance(dependency_id, str) or not _id_exists(

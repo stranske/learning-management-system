@@ -581,3 +581,67 @@ def test_goal_without_target_nodes_is_not_reported_mastered(db_session: Session)
 
     assert selection.prompt_id is None
     assert not selection.all_goal_topics_mastered
+
+
+def test_select_next_ignores_draft_prerequisite_edge(db_session: Session) -> None:
+    """Published-only regression: draft edges must not block practice-next selection."""
+    ids = _seed_prerequisite_goal(db_session)
+    # Add a second unmastered prerequisite via a *draft* edge (not published).
+    # The draft edge should be ignored, so the target prompt should be offered.
+    draft_prereq = create_knowledge_node(
+        db_session,
+        title="Draft prerequisite topic",
+        knowledge_type="conceptual",
+        scope="personal",
+        actor_id="author-1",
+        status="published",
+    )
+    # Create a draft edge from target to draft_prereq
+    db_session.add(
+        KnowledgeEdge(
+            source_node_id=ids["target_id"],
+            target_node_id=draft_prereq.id,
+            edge_type="prerequisite",
+            source_scope="personal",
+            target_scope="personal",
+            is_graph_reference=False,
+            status="draft",
+        )
+    )
+    # Create a published prompt for the draft prereq node
+    draft_prereq_prompt = Prompt(
+        id="prompt-draft-prereq",
+        target_node_id=draft_prereq.id,
+        learning_goal_id=ids["goal_id"],
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        authoring_method="human-authored",
+        authoring_actor="author-1",
+        source_references=[
+            SourceReference(
+                id="source-draft-prereq",
+                source_type="url",
+                stable_locator="https://example.test/draft-prereq",
+                content_hash="hash-draft-prereq",
+                source_visibility="public",
+                drift_status="current",
+            )
+        ],
+        versions=[PromptVersion(version_number=1, body="Draft prereq body.", created_by="author-1")],
+    )
+    db_session.add(draft_prereq_prompt)
+    db_session.flush()
+    publish_prompt(db_session, draft_prereq_prompt, reviewing_actor="reviewer-1")
+    db_session.commit()
+
+    selection = select_next_practice_prompt(
+        db_session, learner_id="learner-1", goal_id=ids["goal_id"]
+    )
+
+    # The published prerequisite edge should block, offering the prereq prompt.
+    # The draft edge should be ignored, so draft_prereq does not block.
+    assert selection.prompt_id == ids["prereq_prompt_id"]
+    assert selection.blocked_topic_id == ids["target_id"]
+    assert selection.blocking_topic_id == ids["prereq_id"]
