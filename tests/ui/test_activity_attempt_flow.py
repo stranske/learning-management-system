@@ -541,9 +541,7 @@ def test_self_grade_rejects_invalid_grade(
     )
     assert response.status_code == 200
     assert "validation-error" in response.text
-    assert "incorrect" in response.text
-    assert "partial" in response.text
-    assert "correct" in response.text
+    assert "Invalid grade. Choose one of: incorrect, partial, correct." in response.text
     with factory() as session:
         assert session.scalars(select(EvidenceRecord)).all() == []
 
