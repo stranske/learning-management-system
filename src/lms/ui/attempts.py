@@ -447,7 +447,7 @@ def _attempt_feedback_surface(
         </section>
         <section aria-labelledby="next-review-heading">
           <h2 id="next-review-heading">Next review</h2>
-          {_next_review_block(session, learner_id=learner_id, ownership_scope=_prompt_scope(session, prompt))}
+          {_next_review_block(session, learner_id=learner_id, ownership_scope=_prompt_scope(session, prompt), knowledge_node_id=prompt.target_node_id if prompt else None)}
         </section>
         <section aria-labelledby="sources-heading" class="source-panel">
           <h2 id="sources-heading">Source citations after attempt</h2>
@@ -551,7 +551,11 @@ def _prompt_scope(session: Session, prompt: Prompt | None) -> OwnershipScope:
 
 
 def _next_review_block(
-    session: Session, *, learner_id: str, ownership_scope: OwnershipScope
+    session: Session,
+    *,
+    learner_id: str,
+    ownership_scope: OwnershipScope,
+    knowledge_node_id: str | None = None,
 ) -> str:
     overview = get_review_queue_overview(
         session,
@@ -561,7 +565,13 @@ def _next_review_block(
     )
     if not overview.items:
         return f"<p class='next-review empty'>{escape(overview.backlog_note)}</p>"
-    item = overview.items[0]
+    if knowledge_node_id is not None:
+        matching_items = [
+            item for item in overview.items if item.knowledge_node_id == knowledge_node_id
+        ]
+        item = matching_items[0] if matching_items else overview.items[0]
+    else:
+        item = overview.items[0]
     return (
         "<p class='next-review'>"
         f"<strong>{escape(item.reason_code)}</strong>: {escape(item.reason_explanation)} "
