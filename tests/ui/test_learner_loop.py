@@ -278,7 +278,55 @@ def test_learn_surface_hides_local_only_source_locator(
     assert "hash-123" in html
 
 
-def _seed_prompt(session: Session, *, visibility: str, locator: str) -> None:
+def test_learn_surface_blocks_draft_prompt(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        _seed_prompt(
+            session, visibility="public", locator="https://example.test/source", status="draft"
+        )
+
+    response = client.get("/learn?learner_id=learner-1&prompt_id=prompt-1")
+
+    assert response.status_code == 200
+    html = response.text
+    assert 'name="response_text"' not in html
+    assert "Prompt not available" in html
+    assert "draft" in html
+
+
+def test_learn_post_rejects_draft_prompt(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        _seed_prompt(
+            session, visibility="public", locator="https://example.test/source", status="draft"
+        )
+
+    response = client.post(
+        "/learn/attempts",
+        data={
+            "learner_id": "learner-1",
+            "prompt_id": "prompt-1",
+            "response_text": "Retrieval practice strengthens recall.",
+            "confidence_rating": "4",
+        },
+    )
+
+    assert response.status_code == 200
+    html = response.text
+    assert "validation-error" in html
+    assert "not published" in html
+    assert 'name="response_text"' not in html
+    with session_factory() as session:
+        assert session.scalars(select(Attempt)).all() == []
+
+
+def _seed_prompt(
+    session: Session, *, visibility: str, locator: str, status: str = "published"
+) -> None:
     source = SourceReference(
         id="source-1",
         source_type="markdown-file",
@@ -296,11 +344,11 @@ def _seed_prompt(session: Session, *, visibility: str, locator: str) -> None:
         intended_cognitive_action="explain",
         demand_level="medium",
         expected_answer_form="short-text",
-        status="published",
+        status=status,
         authoring_method="human-authored",
         authoring_actor="author-1",
-        reviewing_actor="reviewer-1",
-        approval_timestamp=utc_now(),
+        reviewing_actor="reviewer-1" if status == "published" else None,
+        approval_timestamp=utc_now() if status == "published" else None,
         source_references=[source],
     )
     prompt.versions.append(
