@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from lms.auth.models import User
-from lms.export_import import ExportImportError, export_jsonl, import_jsonl
+from lms.export_import import export_jsonl, import_jsonl
 from lms.learners.models import Learner
 from lms.prompts.models import Prompt, PromptVersion, PromptVersionSourceSnapshot
 
@@ -54,7 +54,6 @@ def test_apply_writes_after_dry_run_validation_passes(tmp_path: Path, db_session
     assert summary.counts == {"User": 1, "Learner": 1}
     assert db_session.get(User, "user-1") is not None
     assert db_session.get(Learner, "learner-1") is not None
-
 
 
 def test_apply_accepts_user_without_withheld_pii_fields(
