@@ -339,14 +339,20 @@ async def submit_learn_attempt_route(
 def learner_reviews_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
-    daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the canonical learner review route."""
+    learner = session.get(Learner, learner_id)
+    effective_cap = (
+        learner.daily_item_cap
+        if learner and daily_cap is None
+        else (daily_cap if daily_cap is not None else DEFAULT_DAILY_CAP)
+    )
     return _review_surface(
         session=session,
         learner_id=learner_id,
-        daily_cap=daily_cap,
+        daily_cap=effective_cap,
         ownership_scope=ownership_scope,
     )
 
@@ -355,14 +361,20 @@ def learner_reviews_app_route(
 def learner_review_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
-    daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy learner review route for compatibility."""
+    learner = session.get(Learner, learner_id)
+    effective_cap = (
+        learner.daily_item_cap
+        if learner and daily_cap is None
+        else (daily_cap if daily_cap is not None else DEFAULT_DAILY_CAP)
+    )
     return _review_surface(
         session=session,
         learner_id=learner_id,
-        daily_cap=daily_cap,
+        daily_cap=effective_cap,
         ownership_scope=ownership_scope,
     )
 
@@ -371,14 +383,20 @@ def learner_review_app_route(
 def review_surface_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
-    daily_cap: Annotated[int, Query(ge=1, le=100)] = DEFAULT_DAILY_CAP,
+    daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy Review route for compatibility."""
+    learner = session.get(Learner, learner_id)
+    effective_cap = (
+        learner.daily_item_cap
+        if learner and daily_cap is None
+        else (daily_cap if daily_cap is not None else DEFAULT_DAILY_CAP)
+    )
     return _review_surface(
         session=session,
         learner_id=learner_id,
-        daily_cap=daily_cap,
+        daily_cap=effective_cap,
         ownership_scope=ownership_scope,
     )
 

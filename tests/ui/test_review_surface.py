@@ -156,3 +156,30 @@ def test_completing_review_returns_to_items_scope(
     assert response.headers["location"] == (
         f"/app/learner/reviews?learner_id=learner-1{expected_suffix}"
     )
+
+
+def test_review_surface_uses_learner_daily_item_cap(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    """The review surface uses the learner's daily_item_cap when no query param is given."""
+    client, session_factory = api_client
+    # Create a learner with a custom daily_item_cap
+    with session_factory() as session:
+        from lms.auth.repository import get_or_create_local_dev_user
+        from lms.learners.repository import create_learner_for_user
+
+        user = get_or_create_local_dev_user(session)
+        learner = create_learner_for_user(session, user_id=user.id, display_name="Test Learner")
+        learner.daily_item_cap = 3
+        session.commit()
+        learner_id = learner.id
+
+    # Open the review surface without a daily_cap query param
+    response = client.get(f"/app/learner/reviews?learner_id={learner_id}")
+
+    assert response.status_code == 200
+    html = response.text
+    # Assert the HTML shows Daily cap: 3
+    assert "Daily cap: <strong>3</strong>" in html
+    # Assert the returned count is shown (may be 0 if no items)
+    assert "Returned: <strong>" in html
