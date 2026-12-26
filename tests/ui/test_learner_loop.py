@@ -324,6 +324,42 @@ def test_learn_post_rejects_draft_prompt(
         assert session.scalars(select(Attempt)).all() == []
 
 
+def test_learn_post_keeps_response_when_prompt_unpublished_mid_attempt(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        _seed_prompt(session, visibility="public", locator="https://example.test/source")
+
+    form_page = client.get("/learn?learner_id=learner-1&prompt_id=prompt-1")
+    assert 'name="response_text"' in form_page.text
+
+    with session_factory() as session:
+        prompt = session.get(Prompt, "prompt-1")
+        assert prompt is not None
+        prompt.status = "draft"
+        session.commit()
+
+    response = client.post(
+        "/learn/attempts",
+        data={
+            "learner_id": "learner-1",
+            "prompt_id": "prompt-1",
+            "response_text": "Recall <b>beats</b> rereading.",
+            "confidence_rating": "4",
+        },
+    )
+
+    assert response.status_code == 200
+    html = response.text
+    assert "not published" in html
+    assert 'name="response_text"' not in html
+    assert "Recall &lt;b&gt;beats&lt;/b&gt; rereading." in html
+    assert "<b>beats</b>" not in html
+    with session_factory() as session:
+        assert session.scalars(select(Attempt)).all() == []
+
+
 def _seed_prompt(
     session: Session, *, visibility: str, locator: str, status: str = "published"
 ) -> None:

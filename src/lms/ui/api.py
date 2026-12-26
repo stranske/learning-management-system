@@ -200,6 +200,17 @@ def _learn_surface(
     if prompt is not None and prompt.status != "published":
         # Mirror the canonical activity surface (lms.ui.attempts): only
         # published prompts may be attempted, so no submit form is rendered.
+        # A response typed before the prompt became unavailable stays visible
+        # read-only so the learner can copy it.
+        saved_response = (
+            f"""
+          <section aria-labelledby="saved-response-heading">
+            <h2 id="saved-response-heading">Your response (not submitted)</h2>
+            <pre class="saved-response">{escape(response_text)}</pre>
+          </section>"""
+            if response_text
+            else ""
+        )
         return render_page(
             "Learn",
             f"""
@@ -213,7 +224,7 @@ def _learn_surface(
             <h2 id="prompt-heading">Prompt not available</h2>
             <p>This prompt is {escape(prompt.status)} and cannot be attempted until it is
             published. Ask the author to publish it before practising.</p>
-          </section>
+          </section>{saved_response}
         </main>
         """,
             active_path="/app/learner",
