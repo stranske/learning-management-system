@@ -197,6 +197,38 @@ def _learn_surface(
 ) -> str:
     """Return a mobile-friendly Learn surface wired to the attempt API."""
     prompt = session.get(Prompt, prompt_id) if prompt_id is not None else None
+    if prompt is not None and prompt.status != "published":
+        # Mirror the canonical activity surface (lms.ui.attempts): only
+        # published prompts may be attempted, so no submit form is rendered.
+        # A response typed before the prompt became unavailable stays visible
+        # read-only so the learner can copy it.
+        saved_response = (
+            f"""
+          <section aria-labelledby="saved-response-heading">
+            <h2 id="saved-response-heading">Your response (not submitted)</h2>
+            <pre class="saved-response">{escape(response_text)}</pre>
+          </section>"""
+            if response_text
+            else ""
+        )
+        return render_page(
+            "Learn",
+            f"""
+        <main class="surface learn-surface">
+          <header>
+            <p class="eyebrow">Assigned next task</p>
+            <h1>Learn</h1>
+          </header>
+          {_notice(None, error)}
+          <section aria-labelledby="prompt-heading">
+            <h2 id="prompt-heading">Prompt not available</h2>
+            <p>This prompt is {escape(prompt.status)} and cannot be attempted until it is
+            published. Ask the author to publish it before practising.</p>
+          </section>{saved_response}
+        </main>
+        """,
+            active_path="/app/learner",
+        )
     prompt_body = _prompt_body(prompt) if prompt is not None else "No prompt selected."
     citations = _source_citation_items(prompt) if prompt is not None else []
     provenance = (
@@ -314,6 +346,15 @@ async def submit_learn_attempt_route(
             learner_id=learner_id,
             prompt_id=form.get("prompt_id") or None,
             error="Enter a response and a confidence rating between 1 and 5 before submitting.",
+            response_text=form.get("response_text", ""),
+        )
+    submitted_prompt = session.get(Prompt, payload.prompt_id)
+    if submitted_prompt is not None and submitted_prompt.status != "published":
+        return _learn_surface(
+            session=session,
+            learner_id=learner_id,
+            prompt_id=payload.prompt_id,
+            error="This prompt is not published and cannot be attempted.",
             response_text=form.get("response_text", ""),
         )
     try:
