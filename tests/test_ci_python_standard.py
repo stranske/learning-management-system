@@ -69,7 +69,7 @@ def test_workflow_python_pins_follow_standard() -> None:
     for filename, job in [("ci.yml", "python"), ("pr-00-gate.yml", "python-ci")]:
         workflow = yaml.load((WORKFLOWS / filename).read_text(), Loader=WorkflowLoader)
         inputs = workflow["jobs"][job]["with"]
-        assert json.loads(inputs["python-versions"]) == ["3.13", "3.14"]
+        assert json.loads(inputs["python-versions"]) == ["3.13", "3.14", "3.15"]
         assert inputs["primary-python-version"] == "3.14"
         assert inputs["coverage-python-version"] == "3.14"
 
