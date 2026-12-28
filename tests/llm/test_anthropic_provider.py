@@ -151,13 +151,14 @@ def test_anthropic_provider_passes_model_max_tokens_and_messages() -> None:
     assert "thinking" not in call  # older models run without thinking by default
 
 
-def test_anthropic_provider_runs_sonnet_5_5_without_upfront_thinking() -> None:
-    # Sonnet 5.5 thinks by default and 400s on thinking.type=disabled; between_tools is its
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5-6"])
+def test_anthropic_provider_runs_sonnet_5_x_without_upfront_thinking(model: str) -> None:
+    # Sonnet 5.x thinks by default and 400s on thinking.type=disabled; between_tools is its
     # lowest setting and, with no tools, returns text only (matching the 4.6-era behavior).
     factory = _stub_factory()
     provider = AnthropicProvider(api_key="test-key", client_factory=factory)
     provider.complete(
-        model="claude-sonnet-5-5",
+        model=model,
         prompt="Explain spaced retrieval.",
         max_tokens=None,
         timeout_seconds=None,

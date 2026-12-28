@@ -158,6 +158,7 @@ _ANTHROPIC_PRICES_USD_PER_MTOKENS: Mapping[str, tuple[float, float]] = {
     "claude-sonnet-4-7": (3.00, 15.00),
     "claude-sonnet-5": (2.00, 10.00),
     "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
     "claude-opus-4-7": (5.00, 25.00),
     "claude-opus-4-8": (5.00, 25.00),
     "claude-opus-5": (5.00, 25.00),
@@ -173,7 +174,9 @@ _DEFAULT_PRICE: tuple[float, float] = (3.00, 15.00)
 # tuned on Sonnet 4.6 / Haiku 4.5, which ran WITHOUT thinking; with thinking on, reasoning
 # tokens would also consume ``default_max_tokens`` (1024) that budget preflight priced as
 # answer text. ``between_tools`` with no tools returns text only, preserving that behavior.
-_BETWEEN_TOOLS_THINKING_MODELS: frozenset[str] = frozenset({"claude-sonnet-5-5"})
+_BETWEEN_TOOLS_THINKING_MODELS: frozenset[str] = frozenset(
+    {"claude-sonnet-5-5", "claude-sonnet-5-6"}
+)
 
 
 def _anthropic_cost_micro_usd(
