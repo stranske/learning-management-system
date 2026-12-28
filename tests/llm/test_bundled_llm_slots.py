@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from lms.llm.config import DEFAULT_MODE_MODELS
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -17,6 +19,20 @@ def test_bundled_openai_slot_pins_gpt_5_5() -> None:
 
     assert openai_slot["provider"] == "openai"
     assert openai_slot["model"] == "gpt-5.5"
+
+
+def test_bundled_anthropic_slot_pins_claude_sonnet_5_6() -> None:
+    slots_path = REPO_ROOT / "config" / "llm_slots.json"
+    with slots_path.open(encoding="utf-8") as config:
+        anthropic_slot = json.load(config)["slots"][1]
+
+    assert anthropic_slot["provider"] == "anthropic"
+    assert anthropic_slot["model"] == "claude-sonnet-5-6"
+
+
+def test_default_mode_models_pin_transfer_and_authoring_to_claude_sonnet_5_6() -> None:
+    assert DEFAULT_MODE_MODELS["transfer"] == "claude-sonnet-5-6"
+    assert DEFAULT_MODE_MODELS["authoring-assist"] == "claude-sonnet-5-6"
 
 
 def test_bundled_openai_slot_resolves_to_native_verifier_model(
