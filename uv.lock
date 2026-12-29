@@ -13,6 +13,25 @@ resolution-markers = [
     "python_full_version < '3.14' and sys_platform != 'emscripten' and sys_platform != 'win32'",
 ]
 
+[options]
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+exclude-newer-span = "P3D"
+
+[options.exclude-newer-package]
+black = false
+coverage = false
+docformatter = false
+hypothesis = false
+isort = false
+mypy = false
+pytest = false
+pytest-cov = false
+pytest-xdist = false
+ruff = false
+
+[manifest]
+constraints = [{ name = "coverage", specifier = "==7.18.0" }]
+
 [[package]]
 name = "alembic"
 version = "1.20.1"
