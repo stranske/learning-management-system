@@ -69,7 +69,9 @@ comm==0.2.3
     #   ipykernel
     #   ipywidgets
 coverage==7.18.0
-    # via pytest-cov
+    # via
+    #   -c (workspace)
+    #   pytest-cov
 debugpy==1.8.22
     # via ipykernel
 defusedxml==0.7.1
