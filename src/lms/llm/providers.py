@@ -158,6 +158,7 @@ _ANTHROPIC_PRICES_USD_PER_MTOKENS: Mapping[str, tuple[float, float]] = {
     "claude-sonnet-4-7": (3.00, 15.00),
     "claude-sonnet-5": (2.00, 10.00),
     "claude-sonnet-5-5": (2.00, 10.00),
+    "claude-sonnet-5-6": (2.00, 10.00),
     "claude-opus-4-7": (5.00, 25.00),
     "claude-opus-4-8": (5.00, 25.00),
     "claude-opus-5": (5.00, 25.00),
