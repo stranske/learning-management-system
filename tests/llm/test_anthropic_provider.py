@@ -178,6 +178,7 @@ def test_anthropic_provider_omits_between_tools_for_sonnet_5_6() -> None:
         timeout_seconds=None,
     )
     call = provider._client.messages.calls[0]  # noqa: SLF001
+    assert call["max_tokens"] == provider.default_max_tokens
     assert "thinking" not in call
 
 
