@@ -457,6 +457,7 @@ typing-extensions==4.16.0
     # via
     #   alembic
     #   anthropic
+    #   anyio
     #   beautifulsoup4
     #   fastapi
     #   fsrs
