@@ -174,9 +174,7 @@ _DEFAULT_PRICE: tuple[float, float] = (3.00, 15.00)
 # tuned on Sonnet 4.6 / Haiku 4.5, which ran WITHOUT thinking; with thinking on, reasoning
 # tokens would also consume ``default_max_tokens`` (1024) that budget preflight priced as
 # answer text. ``between_tools`` with no tools returns text only, preserving that behavior.
-_BETWEEN_TOOLS_THINKING_MODELS: frozenset[str] = frozenset(
-    {"claude-sonnet-5-5", "claude-sonnet-5-6"}
-)
+_BETWEEN_TOOLS_THINKING_MODELS: frozenset[str] = frozenset({"claude-sonnet-5-5"})
 
 
 def _anthropic_cost_micro_usd(

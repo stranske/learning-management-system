@@ -151,7 +151,7 @@ def test_anthropic_provider_passes_model_max_tokens_and_messages() -> None:
     assert "thinking" not in call  # older models run without thinking by default
 
 
-@pytest.mark.parametrize("model", ["claude-sonnet-5-5", "claude-sonnet-5-6"])
+@pytest.mark.parametrize("model", ["claude-sonnet-5-5"])
 def test_anthropic_provider_runs_sonnet_5_x_without_upfront_thinking(model: str) -> None:
     # Sonnet 5.x thinks by default and 400s on thinking.type=disabled; between_tools is its
     # lowest setting and, with no tools, returns text only (matching the 4.6-era behavior).
@@ -166,6 +166,31 @@ def test_anthropic_provider_runs_sonnet_5_x_without_upfront_thinking(model: str)
     call = provider._client.messages.calls[0]  # noqa: SLF001
     assert call["thinking"] == {"type": "between_tools"}
     assert "temperature" not in call
+
+
+def test_anthropic_provider_omits_between_tools_for_sonnet_5_6() -> None:
+    factory = _stub_factory()
+    provider = AnthropicProvider(api_key="test-key", client_factory=factory)
+    provider.complete(
+        model="claude-sonnet-5-6",
+        prompt="Explain spaced retrieval.",
+        max_tokens=None,
+        timeout_seconds=None,
+    )
+    call = provider._client.messages.calls[0]  # noqa: SLF001
+    assert "thinking" not in call
+
+
+def test_anthropic_provider_prices_sonnet_5_6_at_published_rates() -> None:
+    factory = _stub_factory(input_tokens=1_000, output_tokens=500)
+    provider = AnthropicProvider(api_key="test-key", client_factory=factory)
+    response = provider.complete(
+        model="claude-sonnet-5-6",
+        prompt="Boundary test.",
+        max_tokens=64,
+        timeout_seconds=None,
+    )
+    assert response.cost_micro_usd == 7_000
 
 
 @pytest.mark.parametrize(("input_tokens", "expected_cost"), [(100_000, 10_200), (100_001, 51_000)])
