@@ -498,9 +498,10 @@ def test_persisted_prerequisite_cycle_does_not_block_target_on_itself(
 
     selection = select_next_practice_prompt(db_session, learner_id="learner-1", goal_id=goal_id)
 
-    assert selection.prompt_id == "prompt-target"
-    assert selection.blocked_topic_id is None
-    assert selection.blocking_topic_id is None
+    assert selection.prompt_id is None
+    assert selection.blocked_topic_id == target
+    assert selection.blocking_topic_id == other
+    assert selection.blocking_topic_id != target
 
 
 def test_diamond_prerequisite_subgraph_is_expanded_once(
@@ -535,8 +536,9 @@ def test_diamond_prerequisite_subgraph_is_expanded_once(
 
     selection = select_next_practice_prompt(db_session, learner_id="learner-1", goal_id=goal_id)
 
-    assert selection.prompt_id == "prompt-target"
-    assert selection.blocked_topic_id is None
+    assert selection.prompt_id is None
+    assert selection.blocked_topic_id == target
+    assert selection.blocking_topic_id == left
     assert expanded.count(shared) == 1
     assert expanded.count(leaf) == 1
     assert sorted(expanded) == sorted([target, left, right, shared, leaf])
@@ -612,4 +614,105 @@ def test_select_next_ignores_draft_prerequisite_edge(db_session: Session) -> Non
 
     assert selection.prompt_id == "prompt-target"
     assert selection.prompt_id != "prompt-draft-prereq"
+    assert selection.blocking_topic_id is None
+
+
+def test_unmastered_prerequisite_with_draft_prompt_still_blocks_target(
+    db_session: Session,
+) -> None:
+    """Changing a prerequisite prompt to draft must keep the target blocked and named."""
+    ids = _seed_prerequisite_goal(db_session)
+    prereq_prompt = db_session.get(Prompt, ids["prereq_prompt_id"])
+    assert prereq_prompt is not None
+    prereq_prompt.status = "draft"
+    db_session.commit()
+
+    selection = select_next_practice_prompt(
+        db_session, learner_id="learner-1", goal_id=ids["goal_id"]
+    )
+
+    assert selection.prompt_id is None
+    assert selection.blocked_topic_id == ids["target_id"]
+    assert selection.blocked_topic_title == "Target topic"
+    assert selection.blocking_topic_id == ids["prereq_id"]
+    assert selection.blocking_topic_title == "Prerequisite topic"
+    assert not selection.all_goal_topics_mastered
+
+
+def test_unmastered_promptless_prerequisite_chain_blocks_target(db_session: Session) -> None:
+    """A chain of unmastered promptless prerequisites must not fall back to the target."""
+    _ensure_learner(db_session)
+    target = _node(db_session, "Target topic")
+    mid = _node(db_session, "Middle prerequisite")
+    deep = _node(db_session, "Deep prerequisite")
+    _edge(db_session, target, mid)
+    _edge(db_session, mid, deep)
+    goal_id = _personal_goal(db_session, [target])
+    _publish(db_session, prompt_id="prompt-target", node_id=target, goal_id=goal_id)
+    db_session.commit()
+
+    selection = select_next_practice_prompt(db_session, learner_id="learner-1", goal_id=goal_id)
+
+    assert selection.prompt_id is None
+    assert selection.blocked_topic_id == target
+    assert selection.blocked_topic_title == "Target topic"
+    assert selection.blocking_topic_id == mid
+    assert selection.blocking_topic_title == "Middle prerequisite"
+
+
+def test_promptless_prerequisite_does_not_hide_sibling_prerequisite_with_prompt(
+    db_session: Session,
+) -> None:
+    """An unmastered sibling prerequisite with a published prompt is preferred over a promptless one."""
+    _ensure_learner(db_session)
+    target = _node(db_session, "Target topic")
+    promptless_prereq = _node(db_session, "Promptless prerequisite")
+    published_prereq = _node(db_session, "Published prerequisite")
+    _edge(db_session, target, promptless_prereq)
+    _edge(db_session, target, published_prereq)
+    goal_id = _personal_goal(db_session, [target])
+    _publish(
+        db_session,
+        prompt_id="prompt-published-prereq",
+        node_id=published_prereq,
+        goal_id=goal_id,
+    )
+    _publish(db_session, prompt_id="prompt-target", node_id=target, goal_id=goal_id)
+    db_session.commit()
+
+    selection = select_next_practice_prompt(db_session, learner_id="learner-1", goal_id=goal_id)
+
+    assert selection.prompt_id == "prompt-published-prereq"
+    assert selection.blocked_topic_id == target
+    assert selection.blocking_topic_id == published_prereq
+
+
+def test_blocked_promptless_target_allows_unblocked_sibling_target_in_same_goal(
+    db_session: Session,
+) -> None:
+    """A promptless blocker on one goal target skips that target rather than offering it."""
+    _ensure_learner(db_session)
+    blocked_target = _node(db_session, "Blocked target")
+    promptless_prereq = _node(db_session, "Promptless prerequisite")
+    ready_target = _node(db_session, "Ready target")
+    _edge(db_session, blocked_target, promptless_prereq)
+    goal_id = _personal_goal(db_session, [blocked_target, ready_target])
+    _publish(
+        db_session,
+        prompt_id="prompt-blocked-target",
+        node_id=blocked_target,
+        goal_id=goal_id,
+    )
+    _publish(
+        db_session,
+        prompt_id="prompt-ready-target",
+        node_id=ready_target,
+        goal_id=goal_id,
+    )
+    db_session.commit()
+
+    selection = select_next_practice_prompt(db_session, learner_id="learner-1", goal_id=goal_id)
+
+    assert selection.prompt_id == "prompt-ready-target"
+    assert selection.blocked_topic_id is None
     assert selection.blocking_topic_id is None

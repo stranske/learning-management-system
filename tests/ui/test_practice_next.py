@@ -505,3 +505,29 @@ def test_practice_next_without_goal_id_skips_promptless_first_goal(
 
     assert response.status_code == 200
     assert _attempt_prompt_ids(response.text) == ["prompt-open"]
+
+
+def test_draft_prerequisite_prompt_blocks_target_without_offering_target_link(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    """Changing only the prerequisite prompt to draft must keep the target blocked on Practice Next."""
+    client, session_factory = api_client
+    with session_factory() as session:
+        ids = _seed_prerequisite_goal(session)
+        prereq_prompt = session.get(Prompt, ids["prereq_prompt_id"])
+        assert prereq_prompt is not None
+        prereq_prompt.status = "draft"
+        session.commit()
+
+    for url in (
+        f"{PRACTICE_NEXT_PATH}?learner_id=learner-1&goal_id={ids['goal_id']}",
+        f"{PRACTICE_NEXT_PATH}?learner_id=learner-1",
+    ):
+        response = client.get(url)
+        assert response.status_code == 200
+        html = response.text
+        assert _attempt_prompt_ids(html) == []
+        assert f'prompt_id={ids["target_prompt_id"]}' not in html
+        assert "Target topic" in html
+        assert "Prerequisite topic" in html
+        assert "blocked" in html.lower()
