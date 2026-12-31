@@ -735,6 +735,8 @@ def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> Non
         if session.get(model, record_id) is not None:
             raise ExportImportError(f"{record_type}:{record_id} already exists")
 
+    imported_node_scopes = _imported_knowledge_node_scopes(entries)
+
     for entry in entries:
         record_type = entry["type"]
         record = entry["record"]
@@ -775,6 +777,74 @@ def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> Non
                         f"{record_type}:{record['id']} references missing "
                         f"{dependency_type}:{dependency_id}"
                     )
+        if record_type == "KnowledgeEdge":
+            _validate_import_knowledge_edge(session, record, imported_node_scopes)
+
+
+def _imported_knowledge_node_scopes(entries: Sequence[dict[str, Any]]) -> dict[str, str]:
+    scopes: dict[str, str] = {}
+    for entry in entries:
+        if entry["type"] != "KnowledgeNode":
+            continue
+        record = entry["record"]
+        node_id = record["id"]
+        ownership_scope = record.get("ownership_scope")
+        if isinstance(ownership_scope, str):
+            scopes[node_id] = ownership_scope
+    return scopes
+
+
+def _knowledge_node_ownership_scope(
+    session: Session,
+    node_id: str,
+    imported_node_scopes: dict[str, str],
+) -> str | None:
+    if node_id in imported_node_scopes:
+        return imported_node_scopes[node_id]
+    node = session.get(KnowledgeNode, node_id)
+    if node is None:
+        return None
+    return node.ownership_scope
+
+
+def _validate_import_knowledge_edge(
+    session: Session,
+    record: dict[str, Any],
+    imported_node_scopes: dict[str, str],
+) -> None:
+    edge_id = record["id"]
+    source_node_id = record.get("source_node_id")
+    target_node_id = record.get("target_node_id")
+    if not isinstance(source_node_id, str) or not isinstance(target_node_id, str):
+        return
+    source_scope = record.get("source_scope")
+    target_scope = record.get("target_scope")
+    if target_scope is None:
+        target_scope = source_scope
+    is_graph_reference = bool(record.get("is_graph_reference", False))
+    source_node_scope = _knowledge_node_ownership_scope(
+        session, source_node_id, imported_node_scopes
+    )
+    target_node_scope = _knowledge_node_ownership_scope(
+        session, target_node_id, imported_node_scopes
+    )
+    if source_node_scope is None or target_node_scope is None:
+        return
+    if source_node_scope != source_scope:
+        raise ExportImportError(
+            f"KnowledgeEdge:{edge_id} source endpoint {source_node_id!r} scope "
+            f"{source_node_scope!r} does not match requested edge scope {source_scope!r}"
+        )
+    if target_node_scope != target_scope:
+        raise ExportImportError(
+            f"KnowledgeEdge:{edge_id} target endpoint {target_node_id!r} scope "
+            f"{target_node_scope!r} does not match requested target_scope {target_scope!r}"
+        )
+    if source_scope != target_scope and not is_graph_reference:
+        raise ExportImportError(
+            f"KnowledgeEdge:{edge_id} cross-scope edges require is_graph_reference=True "
+            "for personal/institutional linkage"
+        )
 
 
 def _id_exists(
