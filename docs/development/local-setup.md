@@ -80,6 +80,23 @@ python -m lms auth create-user --username dev --display-name 'Dev' --password
 The session cookie persists across requests in your browser; clear it (or
 restart with a new `AUTH_SECRET_KEY`) to force a fresh login.
 
+## LLM daily usage readout
+
+Every provider settlement (including failed adapter attempts and charges that
+never produce a saved `llm_sessions` row) appends a row to `llm_usage_receipts`.
+Saved sessions are a subset: they add learner-linked trace records, while
+sessionless settlements still appear in the usage accounting.
+
+After migrations, print one UTC day's persisted totals (four lines, one per mode;
+zeros explicit; costs in micro-USD with synthetic vs actual split):
+
+```bash
+python -m lms llm usage --day 2026-09-20
+```
+
+Omit `--day` to use today's UTC date. The same line shape is logged when the
+in-process budget tracker rolls into a new UTC day.
+
 ## Running tests
 
 ```bash

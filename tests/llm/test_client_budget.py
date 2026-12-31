@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
-from datetime import UTC, datetime, timedelta
+from contextlib import contextmanager
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -12,11 +14,20 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
 from lms.llm.budgets import DailyBudgetTracker, DailyUsage, ModeUsage
-from lms.llm.client import LLMClient
+from lms.llm.client import GoldSetEntry, LLMClient
 from lms.llm.config import LLMConfig, load_llm_config_from_env
-from lms.llm.exceptions import BudgetExceeded, ProviderCallError
-from lms.llm.models import LLM_MODES, LLMFeedbackEvent, LLMSession
+from lms.llm.exceptions import (
+    BudgetExceeded,
+    ProviderCallError,
+    StructuredOutputValidationError,
+)
+from lms.llm.models import LLM_MODES, LLMFeedbackEvent, LLMSession, LLMUsageReceipt
 from lms.llm.providers import AnthropicProvider, FakeProvider, ProviderResponse
+from lms.llm.runtime import build_daily_budget_tracker, build_persisted_llm_client
+from lms.llm.usage_accounting import (
+    format_daily_summary_lines,
+    summarize_receipts_for_day,
+)
 
 
 def _client(*, global_cap_micro_usd: int, mode_caps: dict[str, int] | None = None) -> LLMClient:
@@ -258,7 +269,10 @@ def test_environment_mode_cap_stops_completion_before_provider(
     mode: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Runtime caps block provider calls without preventing other modes' work."""
-    from lms.llm import api
+    from lms.llm import api, usage_accounting
+
+    monkeypatch.setattr(usage_accounting, "persist_settlement_receipt", lambda **_kwargs: None)
+    monkeypatch.setattr(usage_accounting, "log_closed_day_summary", lambda _day: None)
 
     calls: list[str] = []
 
@@ -626,3 +640,193 @@ def test_failed_provider_call_refunds_budget_reservation() -> None:
         client.complete(mode="practice", prompt="hello", trace_class="formative")
 
     assert client.budget.spent_micro_usd() == 0
+
+
+def _patch_usage_session_scope(monkeypatch: pytest.MonkeyPatch, db_session: object) -> None:
+    from lms.llm import usage_accounting
+
+    @contextmanager
+    def test_scope():
+        try:
+            yield db_session
+            db_session.commit()
+        except Exception:
+            db_session.rollback()
+            raise
+
+    monkeypatch.setattr(usage_accounting, "session_scope", test_scope)
+
+
+def _persisted_fake_client(
+    *,
+    now: list[datetime],
+    global_cap_micro_usd: int = 500_000,
+) -> LLMClient:
+    config = LLMConfig(
+        mode_models=dict.fromkeys(LLM_MODES, "fake-haiku"),
+        global_daily_cap_micro_usd=global_cap_micro_usd,
+        default_provider="fake",
+    )
+    fake = FakeProvider(responder=lambda _model, _prompt: "ok")
+    budget = build_daily_budget_tracker(
+        mode_caps_micro_usd={},
+        global_cap_micro_usd=global_cap_micro_usd,
+        _clock=lambda: now[0],
+    )
+    return build_persisted_llm_client(config=config, providers={"fake": fake}, budget=budget)
+
+
+def test_persisted_usage_reports_prior_day_after_restart(
+    db_session: object,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Settlement receipts survive restart; log and CLI readout match persisted rows."""
+    from sqlalchemy import func, select
+
+    _patch_usage_session_scope(monkeypatch, db_session)
+    day_one = datetime(2026, 9, 20, 15, 30, tzinfo=UTC)
+    now = [day_one]
+    client = _persisted_fake_client(now=now)
+
+    client.complete(mode="study-coach", prompt="day-one coach", trace_class="formative")
+    client.complete(mode="practice", prompt="day-one practice", trace_class="formative")
+
+    now[0] = day_one + timedelta(days=1)
+    with caplog.at_level(logging.INFO, logger="lms.llm.usage"):
+        assert client.budget.spent_micro_usd() == 0
+
+    logged = [
+        record.message for record in caplog.records if record.message.startswith("llm-daily-usage")
+    ]
+    reported_day = date(2026, 9, 20)
+    by_mode = summarize_receipts_for_day(db_session, reported_day)
+    expected = format_daily_summary_lines(reported_day, by_mode)
+    assert logged == expected
+    assert len(logged) == len(LLM_MODES)
+    assert by_mode["study-coach"].provider_calls == 1
+    assert by_mode["practice"].provider_calls == 1
+    assert by_mode["transfer"].provider_calls == 0
+    assert by_mode["authoring-assist"].provider_calls == 0
+    assert by_mode["study-coach"].synthetic_cost_micro_usd == by_mode["study-coach"].cost_micro_usd
+    assert by_mode["study-coach"].actual_cost_micro_usd == 0
+
+    restarted = _persisted_fake_client(now=now)
+    assert restarted is not client
+    cli_lines = format_daily_summary_lines(reported_day, by_mode)
+    assert cli_lines == logged
+    assert db_session.scalar(select(func.count(LLMUsageReceipt.id))) == 2
+
+
+class _RejectingSchema:
+    @classmethod
+    def model_validate_json(cls, payload: str) -> object:
+        raise ValueError("invalid structured output")
+
+
+def test_validation_failure_after_charge_persists_one_sessionless_receipt(
+    db_session: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import func, select
+
+    _patch_usage_session_scope(monkeypatch, db_session)
+    now = [datetime(2026, 9, 20, 12, tzinfo=UTC)]
+    client = _persisted_fake_client(now=now)
+
+    with pytest.raises(StructuredOutputValidationError):
+        client.complete(
+            mode="transfer",
+            prompt='{"bad": true}',
+            trace_class="formative",
+            structured_output_schema=_RejectingSchema,
+        )
+
+    assert db_session.scalar(select(func.count(LLMSession.id))) == 0
+    assert db_session.scalar(select(func.count(LLMUsageReceipt.id))) == 1
+    receipt = db_session.scalars(select(LLMUsageReceipt)).one()
+    assert receipt.mode == "transfer"
+    assert receipt.cost_micro_usd > 0
+
+
+def test_citation_fallback_and_failed_adapter_each_count_once(
+    db_session: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy import func, select
+
+    _patch_usage_session_scope(monkeypatch, db_session)
+    now = [datetime(2026, 9, 20, 12, tzinfo=UTC)]
+    client = _persisted_fake_client(now=now)
+    client.providers["fake"] = FakeProvider(responder=lambda _model, _prompt: "uncited answer")
+
+    client.complete(
+        mode="study-coach",
+        prompt="needs citation",
+        trace_class="formative",
+        source_constraints=["source:algebra"],
+        citation_fallback="Local fallback text without learner identifiers.",
+    )
+
+    class _FailingProvider:
+        name = "failing"
+        input_token_cost_micro_usd = 3
+        output_token_cost_micro_usd = 15
+        default_max_tokens = 16
+
+        def complete(
+            self,
+            *,
+            model: str,
+            prompt: str,
+            max_tokens: int | None,
+            timeout_seconds: float | None,
+        ) -> ProviderResponse:
+            raise ProviderCallError("down")
+
+    failing_config = LLMConfig(
+        mode_models=dict.fromkeys(LLM_MODES, "failing-model"),
+        global_daily_cap_micro_usd=500_000,
+        default_provider="failing",
+    )
+    failing_client = build_persisted_llm_client(
+        config=failing_config,
+        providers={"failing": _FailingProvider()},
+        budget=build_daily_budget_tracker(
+            mode_caps_micro_usd={},
+            global_cap_micro_usd=500_000,
+            _clock=lambda: now[0],
+        ),
+    )
+    with pytest.raises(ProviderCallError):
+        failing_client.complete(mode="practice", prompt="will fail", trace_class="formative")
+
+    blocked = _persisted_fake_client(now=now, global_cap_micro_usd=1)
+    with pytest.raises(BudgetExceeded):
+        blocked.complete(mode="authoring-assist", prompt="too big", trace_class="formative")
+
+    replay_client = LLMClient(
+        config=client.config,
+        providers=client.providers,
+        budget=client.budget,
+    )
+    replay_client.replay(
+        GoldSetEntry(
+            entry_id="eval-1",
+            mode="transfer",
+            prompt="replay only",
+            trace_class="ephemeral",
+        )
+    )
+
+    assert db_session.scalar(select(func.count(LLMUsageReceipt.id))) == 2
+    summary = summarize_receipts_for_day(db_session, date(2026, 9, 20))
+    assert summary["study-coach"].provider_calls == 1
+    assert summary["study-coach"].cost_micro_usd > 0
+    assert summary["practice"].provider_calls == 1
+    assert summary["practice"].cost_micro_usd == 0
+    logged_lines = format_daily_summary_lines(date(2026, 9, 20), summary)
+    joined = "\n".join(logged_lines)
+    assert "learner" not in joined.lower()
+    assert "uncited" not in joined
+    assert "Local fallback" not in joined

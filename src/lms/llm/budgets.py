@@ -69,6 +69,7 @@ class DailyBudgetTracker:
     _period_start: date = field(init=False)
     _period_generation: int = field(default=0, init=False)
     _mode_usage: dict[str, ModeUsage] = field(default_factory=dict, init=False)
+    on_previous_day_closed: Callable[[date], None] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         self._period_start = self._utc_today()
@@ -79,6 +80,9 @@ class DailyBudgetTracker:
     def _roll_period_locked(self, today: date) -> None:
         """Drain the previous UTC day's spend before a read or write."""
         if today > self._period_start:
+            closed_day = self._period_start
+            if self.on_previous_day_closed is not None:
+                self.on_previous_day_closed(closed_day)
             self._global_spend = 0
             self._mode_spend.clear()
             self._mode_usage.clear()
@@ -165,9 +169,9 @@ class DailyBudgetTracker:
             reservation.settled = True
             return settled_at
 
-    def release(self, reservation: BudgetReservation, *, provider_called: bool = False) -> None:
+    def release(self, reservation: BudgetReservation, *, provider_called: bool = False) -> datetime:
         """Refund a reservation in full when no cost was reported."""
-        self.commit(reservation, 0, provider_called=provider_called)
+        return self.commit(reservation, 0, provider_called=provider_called)
 
     def preflight(self, mode: str, projected_cost_micro_usd: int) -> None:
         """Raise :class:`BudgetExceeded` if a call would breach a cap.
