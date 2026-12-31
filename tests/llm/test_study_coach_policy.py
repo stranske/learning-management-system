@@ -229,6 +229,7 @@ PUBLIC_QUESTION_SENTINEL = "RETRIEVAL_QUESTION_BODY_976"
 LOCAL_QUESTION_SENTINEL = "HUMAN_AUTHORED_LOCAL_QUESTION_976"
 SOURCE_DERIVED_QUESTION_SENTINEL = "SOURCE_DERIVED_PROMPT_BODY_976"
 SOURCE_DERIVED_LOCAL_EXCERPT_SENTINEL = "SOURCE_DERIVED_LOCAL_EXCERPT_976"
+MIXED_LOCAL_LOCATOR = "docs/private/mixed-source-976.md"
 
 
 def _seed_public_grounded_prompt(
@@ -236,6 +237,7 @@ def _seed_public_grounded_prompt(
     *,
     node_provenance: str = "imported",
     authoring_method: str = "human-authored",
+    link_local_source: bool = False,
 ) -> dict[str, str]:
     from lms.graphs.repository import create_knowledge_node
     from lms.learners.repository import create_learner_for_user, create_learning_goal
@@ -262,6 +264,31 @@ def _seed_public_grounded_prompt(
         source_reference_id=source.id,
         description=PUBLIC_EXCERPT_SENTINEL,
     )
+    source_reference_ids = [source.id]
+    target_node_ids = [node.id]
+    if link_local_source:
+        local_source = create_source_reference(
+            session,
+            source_type="internal-note",
+            stable_locator=MIXED_LOCAL_LOCATOR,
+            content="Backing text for the local-only source.",
+            actor_id=f"user:{user_id}",
+            source_visibility="local-only",
+        )
+        local_node = create_knowledge_node(
+            session,
+            title="Local-only study topic",
+            knowledge_type="conceptual",
+            scope="personal",
+            status="published",
+            actor_id=f"user:{user_id}",
+            provenance="imported",
+            source_reference_id=local_source.id,
+            description=SOURCE_DERIVED_LOCAL_EXCERPT_SENTINEL,
+        )
+        source_reference_ids.append(local_source.id)
+        target_node_ids.append(local_node.id)
+
     learner = create_learner_for_user(
         session,
         user_id=user_id,
@@ -272,7 +299,7 @@ def _seed_public_grounded_prompt(
         learner_id=learner.id,
         title="Grounded goal",
         knowledge_type="conceptual",
-        target_node_ids=[node.id],
+        target_node_ids=target_node_ids,
         ownership_scope="personal",
     )
     prompt = create_prompt(
@@ -284,7 +311,7 @@ def _seed_public_grounded_prompt(
         demand_level="medium",
         expected_answer_form="short-text",
         body=PUBLIC_QUESTION_SENTINEL,
-        source_reference_ids=[source.id],
+        source_reference_ids=source_reference_ids,
         authoring_method=authoring_method,
         authoring_actor=f"user:{user_id}",
     )
@@ -480,12 +507,19 @@ def test_resolve_unknown_source_visibility_fails_closed(db_session: Session) -> 
 
 
 @pytest.mark.parametrize(
-    ("authoring_method", "node_provenance", "includes_excerpt"),
+    (
+        "authoring_method",
+        "node_provenance",
+        "link_local_source",
+        "includes_question",
+        "includes_excerpt",
+    ),
     [
-        ("human-authored", "imported", True),
-        ("human-authored", "llm-proposed", False),
-        ("imported", "imported", True),
-        ("llm-generated", "imported", True),
+        ("human-authored", "imported", False, True, True),
+        ("human-authored", "llm-proposed", False, True, False),
+        ("imported", "imported", False, True, True),
+        ("llm-generated", "imported", False, True, True),
+        pytest.param("llm-generated", "imported", True, False, True, id="mixed-visibility"),
     ],
 )
 def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
@@ -493,6 +527,8 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     monkeypatch: pytest.MonkeyPatch,
     authoring_method: str,
     node_provenance: str,
+    link_local_source: bool,
+    includes_question: bool,
     includes_excerpt: bool,
 ) -> None:
     from lms.llm import api as llm_api
@@ -502,7 +538,10 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     client, factory = api_client
     with factory() as session:
         ids = _seed_public_grounded_prompt(
-            session, node_provenance=node_provenance, authoring_method=authoring_method
+            session,
+            node_provenance=node_provenance,
+            authoring_method=authoring_method,
+            link_local_source=link_local_source,
         )
     captured: list[str] = []
 
@@ -523,13 +562,17 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     assert response.status_code == 200
     assert captured
     provider_prompt = captured[0]
-    assert PUBLIC_QUESTION_SENTINEL in provider_prompt
-    assert RETRIEVAL_QUESTION_BEGIN in provider_prompt
+    assert (PUBLIC_QUESTION_SENTINEL in provider_prompt) == includes_question
+    assert (RETRIEVAL_QUESTION_BEGIN in provider_prompt) == includes_question
     assert (PUBLIC_EXCERPT_SENTINEL in provider_prompt) == includes_excerpt
     assert (SOURCE_EXCERPTS_BEGIN in provider_prompt) == includes_excerpt
+    assert SOURCE_DERIVED_LOCAL_EXCERPT_SENTINEL not in provider_prompt
+    locators = [ids["stable_locator"]]
+    if link_local_source:
+        locators.append(MIXED_LOCAL_LOCATOR)
     assert (
         f"Citation requirement: Cite each required stable locator in your response: "
-        f"{ids['stable_locator']}" in provider_prompt
+        f"{', '.join(sorted(locators))}" in provider_prompt.splitlines()
     )
 
 
