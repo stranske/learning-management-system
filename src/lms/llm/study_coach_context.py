@@ -11,7 +11,6 @@ from lms.graphs.models import KnowledgeNode
 from lms.prompts.models import AUTHORING_METHODS, Prompt
 from lms.sources.models import SOURCE_VISIBILITIES, SourceReference
 
-_IMPORTED_EXCERPT_PROVENANCES = frozenset({"imported", "llm-proposed"})
 _SOURCE_DERIVED_AUTHORING = frozenset({"imported", "llm-generated"})
 
 
@@ -85,7 +84,7 @@ def _excerpt_for_reference(
     target = prompt.target_node
     if (
         target.source_reference_id == reference.id
-        and target.provenance in _IMPORTED_EXCERPT_PROVENANCES
+        and target.provenance == "imported"
         and target.description
     ):
         return target.description.strip()
@@ -99,7 +98,7 @@ def _excerpt_for_reference(
         .where(
             KnowledgeNode.id.in_(goal_node_ids),
             KnowledgeNode.source_reference_id == reference.id,
-            KnowledgeNode.provenance.in_(tuple(_IMPORTED_EXCERPT_PROVENANCES)),
+            KnowledgeNode.provenance == "imported",
             KnowledgeNode.description.is_not(None),
         )
         .order_by(KnowledgeNode.id)

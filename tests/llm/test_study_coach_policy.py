@@ -230,7 +230,9 @@ LOCAL_QUESTION_SENTINEL = "HUMAN_AUTHORED_LOCAL_QUESTION_976"
 IMPORTED_PROMPT_SENTINEL = "IMPORTED_PROMPT_BODY_976"
 
 
-def _seed_public_grounded_prompt(session: Session) -> dict[str, str]:
+def _seed_public_grounded_prompt(
+    session: Session, *, node_provenance: str = "imported"
+) -> dict[str, str]:
     from lms.graphs.repository import create_knowledge_node
     from lms.learners.repository import create_learner_for_user, create_learning_goal
     from lms.prompts.repository import create_prompt, publish_prompt
@@ -252,7 +254,7 @@ def _seed_public_grounded_prompt(session: Session) -> dict[str, str]:
         scope="personal",
         status="published",
         actor_id=f"user:{user_id}",
-        provenance="imported",
+        provenance=node_provenance,
         source_reference_id=source.id,
         description=PUBLIC_EXCERPT_SENTINEL,
     )
@@ -471,9 +473,14 @@ def test_resolve_unknown_source_visibility_fails_closed(db_session: Session) -> 
         resolve_study_coach_prompt_context(db_session, prompt)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize(
+    ("node_provenance", "includes_excerpt"), [("imported", True), ("llm-proposed", False)]
+)
 def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     api_client: tuple[TestClient, sessionmaker[Session]],
     monkeypatch: pytest.MonkeyPatch,
+    node_provenance: str,
+    includes_excerpt: bool,
 ) -> None:
     from lms.llm import api as llm_api
     from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN, SOURCE_EXCERPTS_BEGIN
@@ -481,7 +488,7 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
 
     client, factory = api_client
     with factory() as session:
-        ids = _seed_public_grounded_prompt(session)
+        ids = _seed_public_grounded_prompt(session, node_provenance=node_provenance)
     captured: list[str] = []
 
     recording, _, _ = _recording_client(
@@ -503,8 +510,8 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     provider_prompt = captured[0]
     assert PUBLIC_QUESTION_SENTINEL in provider_prompt
     assert RETRIEVAL_QUESTION_BEGIN in provider_prompt
-    assert PUBLIC_EXCERPT_SENTINEL in provider_prompt
-    assert SOURCE_EXCERPTS_BEGIN in provider_prompt
+    assert (PUBLIC_EXCERPT_SENTINEL in provider_prompt) == includes_excerpt
+    assert (SOURCE_EXCERPTS_BEGIN in provider_prompt) == includes_excerpt
     assert (
         f"Citation requirement: Cite each required stable locator in your response: "
         f"{ids['stable_locator']}" in provider_prompt
