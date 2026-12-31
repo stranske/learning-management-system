@@ -3,9 +3,10 @@
 The v1 policy is deliberately deterministic and explainable. For the
 success path the FSRS evidence adapter is consulted: its rating label and
 rule_id are recorded in the decision log for the Inspect surface. When FSRS
-returns ``insufficient-signal`` the internal
-``_classify_signal`` function is used as a fallback so edge cases (e.g.
+returns the terminal ``insufficient-signal`` fallback the internal
+``_classify_signal`` function is used so edge cases (e.g.
 no explicit correctness flag but a partial score) are handled conservatively.
+Non-finite scores use ``non-finite-score`` and map to fail like other Again=1 rules.
 Excluded evidence returns a non-FSRS receipt without seeding or advancing a card.
 """
 
@@ -519,8 +520,9 @@ _SIGNAL_ORDER: dict[str, int] = {"fail": 0, "low-confidence-success": 1, "succes
 def _fsrs_to_signal(rating: FSRSRating) -> str | None:
     """Map a clear FSRS rating to an internal signal string.
 
-    Insufficient signal may use the conservative fallback. Excluded evidence is
-    intercepted before this mapping and cannot become an interval update.
+    Only the terminal insufficient-signal fallback defers to the internal
+    classifier. Excluded evidence is intercepted before this mapping and cannot
+    become an interval update.
     """
     if not rating.scheduling_included or rating.rule_id == "insufficient-signal":
         return None

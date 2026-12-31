@@ -170,7 +170,7 @@ FSRS_RULES: tuple[FSRSRule, ...] = (
         applies=lambda record: record.correctness is False,
     ),
     FSRSRule(
-        rule_id="insufficient-signal",
+        rule_id="non-finite-score",
         rating="again",
         value=1,
         scheduling_included=True,
@@ -341,13 +341,10 @@ FSRS_SEAM_INVENTORY: tuple[SeamInventoryEntry, ...] = (
         disposition="confirmed",
     ),
     _rule_entry(
-        _RULE_BY_ID["insufficient-signal"],
+        _RULE_BY_ID["non-finite-score"],
         producer="evidence_to_fsrs_rating non-finite guard",
-        consumer="_fsrs_to_signal drops rule_id → _classify_signal fallback",
-        evidence=(
-            "adapter non-finite tests; lms762-nonfinite-probe.py shows adapter "
-            "Again=1 can still advance via success fallback"
-        ),
+        consumer="_fsrs_to_signal → fail → advance_card_state Again=1",
+        evidence="test_non_finite_evidence_reaches_engine_as_again; adapter non-finite parametrized tests",
         disposition="confirmed",
     ),
     _rule_entry(
@@ -399,7 +396,7 @@ FSRS_SEAM_INVENTORY: tuple[SeamInventoryEntry, ...] = (
         kind="rating-rule",
         contract=(
             "No FSRS_RULES match → Again=1 / included / insufficient-signal "
-            "(same rule_id as non-finite guard)"
+            "(distinct from non-finite-score guard)"
         ),
         producer="evidence_to_fsrs_rating terminal return",
         consumer="_fsrs_to_signal returns None → internal classifier path",
@@ -410,8 +407,8 @@ FSRS_SEAM_INVENTORY: tuple[SeamInventoryEntry, ...] = (
         entry_id="_fsrs_to_signal",
         kind="signal-adapter",
         contract=(
-            "Excluded or insufficient-signal → None; value 1→fail, 2→low-confidence-"
-            "success, else success (Easy and Good both become success here)"
+            "Excluded or insufficient-signal fallback → None; non-finite-score and "
+            "other value 1→fail; 2→low-confidence-success, else success"
         ),
         producer="FSRSRating from evidence_to_fsrs_rating",
         consumer="_conservative_signal / _signal_to_rating_value in schedule_from_attempt",
@@ -1049,40 +1046,7 @@ FSRS_KNOWN_REPAIRS: tuple[SeamKnownRepair, ...] = (
 )
 
 
-FSRS_ADDITIONAL_FINDINGS: tuple[SeamAdditionalFinding, ...] = (
-    SeamAdditionalFinding(
-        finding_id="insufficient-signal-success-fallback",
-        loss=(
-            "Non-finite raw score evidence maps to adapter Again=1 / "
-            "insufficient-signal, but schedule_from_attempt drops that verdict "
-            "via _fsrs_to_signal and advances the card through the internal "
-            "success classifier"
-        ),
-        adapter_observation=(
-            "evidence_to_fsrs_rating → value=1, rule_id=insufficient-signal, "
-            "scheduling_included=true"
-        ),
-        consumer_observation=(
-            "decision_log retains fsrs_rating Again=1 while signal=success and "
-            "ReviewCardState.review_count advances with a future due_at"
-        ),
-        evidence_limits=(
-            "Direct/internal schedule_from_attempt path only; public API "
-            "reachability of non-finite raw scores remains unknown"
-        ),
-        prevention_check=(
-            "test_documents_current_nonfinite_fallback_behavior documents the current "
-            "known adapter Again=1 plus consumer success loss, not a prevention gate; without repairing "
-            "service.py or filing a follow-up issue"
-        ),
-        evidence=(
-            "lms762-nonfinite-probe.py; lms762-nonfinite.txt; "
-            "FSRS_SEAM_INVENTORY insufficient-signal disposition=confirmed"
-        ),
-        auto_filed_issue=False,
-        bundled_repair=False,
-    ),
-)
+FSRS_ADDITIONAL_FINDINGS: tuple[SeamAdditionalFinding, ...] = ()
 
 
 def known_repair(repair_id: str) -> SeamKnownRepair:
@@ -1120,6 +1084,6 @@ def additional_finding_adapter_contract_holds() -> bool:
     return (
         rating.value == 1
         and rating.label == "again"
-        and rating.rule_id == "insufficient-signal"
+        and rating.rule_id == "non-finite-score"
         and rating.scheduling_included is True
     )
