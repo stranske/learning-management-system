@@ -333,7 +333,9 @@ def test_dry_run_rejects_scope_mismatch_when_edge_precedes_its_nodes(
         _node_line("node-tgt", ownership_scope="institutional"),
     )
 
-    with pytest.raises(ExportImportError, match="target node scope 'institutional'"):
+    with pytest.raises(
+        ExportImportError, match=r"target endpoint 'node-tgt' scope 'institutional'"
+    ):
         import_jsonl(db_session, path, dry_run=True)
 
 
@@ -361,7 +363,10 @@ def test_dry_run_rejects_scope_mismatch_against_pre_existing_node(
         ),
     )
 
-    with pytest.raises(ExportImportError, match="target node scope 'institutional'"):
+    with pytest.raises(
+        ExportImportError,
+        match=rf"target endpoint '{institutional.id}' scope 'institutional'",
+    ):
         import_jsonl(db_session, path, dry_run=True)
 
     assert db_session.get(KnowledgeNode, institutional.id) is not None
@@ -405,7 +410,7 @@ def test_dry_run_rejects_graph_reference_with_incorrect_endpoint_labels(
         ),
     )
 
-    with pytest.raises(ExportImportError, match="target node scope"):
+    with pytest.raises(ExportImportError, match=r"target endpoint 'node-tgt'"):
         import_jsonl(db_session, path, dry_run=True)
 
 

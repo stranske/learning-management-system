@@ -832,13 +832,13 @@ def _validate_import_knowledge_edge(
         return
     if source_node_scope != source_scope:
         raise ExportImportError(
-            f"KnowledgeEdge:{edge_id} source node scope {source_node_scope!r} does not match "
-            f"requested edge scope {source_scope!r}"
+            f"KnowledgeEdge:{edge_id} source endpoint {source_node_id!r} scope "
+            f"{source_node_scope!r} does not match requested edge scope {source_scope!r}"
         )
     if target_node_scope != target_scope:
         raise ExportImportError(
-            f"KnowledgeEdge:{edge_id} target node scope {target_node_scope!r} does not match "
-            f"requested target_scope {target_scope!r}"
+            f"KnowledgeEdge:{edge_id} target endpoint {target_node_id!r} scope "
+            f"{target_node_scope!r} does not match requested target_scope {target_scope!r}"
         )
     if source_scope != target_scope and not is_graph_reference:
         raise ExportImportError(
