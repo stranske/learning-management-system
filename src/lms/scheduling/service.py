@@ -327,6 +327,15 @@ def _local_day_bounds_utc(*, zone: ZoneInfo, instant: datetime) -> tuple[datetim
     return start_local.astimezone(UTC), end_local.astimezone(UTC)
 
 
+def _learner_zone(learner: Learner | None) -> ZoneInfo:
+    """Resolve the learner's IANA timezone, falling back to UTC when invalid or missing."""
+    key = learner.timezone if learner is not None and learner.timezone else "UTC"
+    try:
+        return ZoneInfo(key)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
 def _pending_queue_statement(*, learner_id: str, scope: OwnershipScope | None) -> Any:
     """Return the standard pending queue statement ordered by scheduler priority.
 
@@ -501,7 +510,7 @@ def get_review_queue_overview(
     scheduler_settings = settings or SchedulerSettings()
     decision_now = now or utc_now()
     learner = session.get(Learner, learner_id)
-    zone = ZoneInfo(learner.timezone if learner is not None else "UTC")
+    zone = _learner_zone(learner)
     day_start, day_end = _local_day_bounds_utc(zone=zone, instant=decision_now)
     completed_today = count_review_completions_for_scope_on_local_day(
         session,
@@ -524,10 +533,18 @@ def get_review_queue_overview(
         items: list[ReviewQueueItem] = []
     else:
         items = list(session.scalars(due_pending.limit(offer_limit)))
+    if remaining_allowance < 1 and completed_today >= scheduler_settings.daily_cap:
+        allowance_note = (
+            f"Today's review allowance is complete ({scheduler_settings.daily_cap}). "
+            "More due work resumes on the next local day. "
+        )
+    elif remaining_allowance < scheduler_settings.daily_cap:
+        allowance_note = f"showing up to {remaining_allowance} more today. "
+    else:
+        allowance_note = f"showing up to {scheduler_settings.daily_cap} today. "
     backlog_note = (
-        f"{backlog_total} pending item(s); showing up to "
-        f"{scheduler_settings.daily_cap} today. The total is informational, not an "
-        "obligation score."
+        f"{backlog_total} pending item(s); {allowance_note}"
+        "The total is informational, not an obligation score."
     )
     return ReviewQueueOverview(
         items=items,
