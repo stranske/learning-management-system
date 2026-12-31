@@ -13,6 +13,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 
+from lms.llm import usage_accounting as usage_accounting_module
 from lms.llm.budgets import DailyBudgetTracker, DailyUsage, ModeUsage
 from lms.llm.client import GoldSetEntry, LLMClient
 from lms.llm.config import LLMConfig, load_llm_config_from_env
@@ -26,6 +27,8 @@ from lms.llm.providers import AnthropicProvider, FakeProvider, ProviderResponse
 from lms.llm.runtime import build_daily_budget_tracker, build_persisted_llm_client
 from lms.llm.usage_accounting import (
     format_daily_summary_lines,
+    log_closed_day_summary,
+    persist_settlement_receipt,
     summarize_receipts_for_day,
 )
 
@@ -686,6 +689,10 @@ def test_persisted_usage_reports_prior_day_after_restart(
     from sqlalchemy import func, select
 
     _patch_usage_session_scope(monkeypatch, db_session)
+    monkeypatch.setattr(usage_accounting_module, "log_closed_day_summary", log_closed_day_summary)
+    monkeypatch.setattr(
+        usage_accounting_module, "persist_settlement_receipt", persist_settlement_receipt
+    )
     caplog.set_level(logging.INFO, logger="lms.llm.usage")
     day_one = datetime(2026, 9, 20, 15, 30, tzinfo=UTC)
     now = [day_one]
