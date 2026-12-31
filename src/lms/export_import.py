@@ -197,11 +197,11 @@ PII_IMPORT_OPTIONAL_FIELDS: dict[str, frozenset[str]] = {
 }
 
 
-def _required_import_fields(record_type: str) -> frozenset[str]:
-    """Required columns for validation, accounting for privacy-preserving import defaults."""
+def _required_import_fields(record_type: str, record: dict[str, Any]) -> frozenset[str]:
+    """Allow omission of identity fields that receive privacy-preserving import defaults."""
     fields = REQUIRED_IMPORT_FIELDS_BY_TYPE[record_type]
     optional = PII_IMPORT_OPTIONAL_FIELDS.get(record_type, frozenset())
-    return fields - optional
+    return fields - optional.difference(record)
 
 
 # Almost every entity is keyed by a UUID string, but the audit log uses an
@@ -784,7 +784,7 @@ def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> Non
         record_type = entry["type"]
         record = entry["record"]
         record_id = record["id"]
-        for field in _required_import_fields(record_type):
+        for field in _required_import_fields(record_type, record):
             if field not in record or record[field] is None:
                 raise ExportImportError(f"{record_type}:{record_id} missing required field {field}")
         if record_type == "ReviewCardState":

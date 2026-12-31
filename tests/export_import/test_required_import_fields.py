@@ -31,9 +31,9 @@ def test_pii_identity_fields_optional_at_validate_import_time() -> None:
     assert "display_name" in user_table
     assert "display_name" in learner_table
 
-    assert "username" not in _required_import_fields("User")
-    assert "display_name" not in _required_import_fields("User")
-    assert "display_name" not in _required_import_fields("Learner")
+    assert "username" not in _required_import_fields("User", {})
+    assert "display_name" not in _required_import_fields("User", {})
+    assert "display_name" not in _required_import_fields("Learner", {})
 
 
 def test_required_import_fields_match_derived_registry_for_sample_models() -> None:
@@ -43,6 +43,6 @@ def test_required_import_fields_match_derived_registry_for_sample_models() -> No
         ("KnowledgeNode", KnowledgeNode),
     ):
         assert REQUIRED_IMPORT_FIELDS_BY_TYPE[record_type] == _table_required_import_fields(model)
-        assert _required_import_fields(record_type).issubset(
+        assert _required_import_fields(record_type, {}).issubset(
             REQUIRED_IMPORT_FIELDS_BY_TYPE[record_type]
         )

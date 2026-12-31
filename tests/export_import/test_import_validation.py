@@ -22,6 +22,7 @@ from lms.auth.models import User
 from lms.export_import import SCHEMA_VERSION, ExportImportError, import_jsonl
 from lms.graphs.models import KnowledgeNode
 from lms.graphs.repository import create_knowledge_node
+from lms.learners.models import Learner
 
 
 def _write(tmp_path: Path, *lines: str) -> Path:
@@ -354,6 +355,36 @@ def test_required_field_rejects_absent_and_explicit_null(
         import_jsonl(db_session, _write(tmp_path, line), dry_run=dry_run)
 
     assert db_session.get(KnowledgeNode, node_id) is None
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "apply"])
+@pytest.mark.parametrize(
+    ("model", "field"), [(User, "username"), (User, "display_name"), (Learner, "display_name")]
+)
+def test_required_identity_fields_reject_explicit_null(
+    db_session: Session,
+    tmp_path: Path,
+    model: type[User] | type[Learner],
+    field: str,
+    dry_run: bool,
+) -> None:
+    record: dict[str, object] = {"id": "null-identity", field: None}
+    lines = []
+    if model is Learner:
+        lines.append(_entry())
+        record["user_id"] = "user-1"
+    record_type = model.__name__
+    lines.append(
+        json.dumps({"type": record_type, "schema_version": SCHEMA_VERSION, "record": record})
+    )
+
+    with pytest.raises(
+        ExportImportError, match=f"{record_type}:null-identity missing required field {field}"
+    ):
+        import_jsonl(db_session, _write(tmp_path, *lines), dry_run=dry_run)
+
+    assert db_session.get(model, "null-identity") is None
+    assert db_session.get(User, "user-1") is None
 
 
 def test_dry_run_rejects_wrong_source_scope_on_edge(db_session: Session, tmp_path: Path) -> None:
