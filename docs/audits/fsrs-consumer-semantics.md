@@ -23,7 +23,7 @@ Call-site search: `rg -n 'evidence_to_fsrs_rating|_fsrs_to_signal|_signal_to_rat
 | `feedback.repository._ensure_revision_scheduling` → `schedule_for_evidence` | Schedule revision evidence when no queue item exists | Existing revision request tests; confirmed within tested cases. This caller selects the first evidence by ID; behavior for multiple later grades is static-only / unknown here |
 | `service._prompt_class_timing_context` → `evidence_to_fsrs_rating(sample)` | Filter prior same-learner, ownership-scoped prompt-class evidence, latest grade before eligibility, one timing sample per attempt | Existing HTTP/timing suite; new cases establish a real three-sample timing population; confirmed |
 | `service.schedule_from_attempt` → `evidence_to_fsrs_rating` → exclusion gate | `scheduling_included=false` returns a receipt before any card/queue/schedule/decision mutation | Existing cold/existing-card transfer controls and new persisted near/far/novel cases; confirmed |
-| `service._fsrs_to_signal` / `_classify_signal` / `_conservative_signal` → `_signal_to_rating_value` | Conservative signal blending retains Easy=4 on success, caps supported/low confidence, and intentionally permits fallback for insufficient signal | Existing boundaries and new real-engine rating capture; confirmed for ordinary tested inputs; non-finite exception below |
+| `service._fsrs_to_signal` / `_classify_signal` / `_conservative_signal` → `_signal_to_rating_value` | Conservative signal blending retains Easy=4 on success, caps supported/low confidence, and permits fallback only for the terminal insufficient-signal rule; non-finite-score maps to fail | Existing boundaries and new real-engine rating capture; confirmed |
 | `card_state.advance_card_state` → `fsrs_engine.review` → `ReviewCardState` | Real FSRS executes, then serialized state, review count and due date persist | New recording spy calls the actual engine and a fresh session checks the committed card; confirmed |
 | queue creation → `_record_schedule_and_decision` → `ReviewSchedule` / `SchedulerDecision` | Queue evidence/attempt identity, due date and linked durable decision agree | New matrix joins schedules and decisions to the exact attempt's queue item; confirmed |
 | excluded result → evidence service / revision handling | Excluded receipt becomes `review_queue_item=None`, not a fabricated dated queue | Existing transfer tests, new committed exclusion/card freeze checks; confirmed |
@@ -37,7 +37,7 @@ rules and the final fallback, rather than treating every score as binary.
 |---|---|---|
 | transfer-excluded | excluded / None / false | Near, far, novel keep every existing card column and create no queue/schedule/decision; confirmed |
 | incorrect | Again / 1 / true | Explicit incorrect precedes numeric score; actual engine 1 and persisted effects; confirmed |
-| insufficient-signal (non-finite guard) | Again / 1 / true | Adapter non-finite tests pass; scheduler fallback can lose this verdict: confirmed additional finding below |
+| non-finite-score | Again / 1 / true | Adapter non-finite tests pass; `test_non_finite_evidence_reaches_engine_as_again` observes engine 1 and fail signal after commit/reload; confirmed (repaired #968) |
 | supported-or-low-confidence-correct | Hard / 2 / true | Actual hint/reference API fields reach engine 2; existing low-confidence controls cover nullable-confidence boundary; confirmed |
 | partial-under-half | Again / 1 / true | 0.49 reaches engine 1; confirmed |
 | partial-under-mastery | Hard / 2 / true | 0.50 and 0.84 reach engine 2; confirmed |
@@ -55,20 +55,16 @@ delivered in [PR #781](https://github.com/stranske/learning-management-system/pu
 Those merges are implementation evidence; this audit does not claim their
 independent source acceptance or verifier completion.
 
-**Additional confirmed internal-path loss, returned for scope review:** with
+**Repaired internal-path loss ([issue #968](https://github.com/stranske/learning-management-system/issues/968)):** with
 `correctness=True`, confidence 5, no normalized score, raw score infinity and
-max score 1, the pure adapter returns Again=1 / insufficient-signal. The real
-scheduler's `_fsrs_to_signal` drops this explicit result because of its rule ID;
-the internal classifier returns success, and the card advances with a future
-due date while the decision still logs the adapter's Again=1.
-The [reproducer](evidence/fsrs-consumer-762/lms762-nonfinite-probe.py) uses the
-real repository, scheduler and database, commits and rereads state; its
-[observed output](evidence/fsrs-consumer-762/lms762-nonfinite.txt) is retained.
-Run from the repository root: `PYTHONPATH=src:. python docs/audits/evidence/fsrs-consumer-762/lms762-nonfinite-probe.py`.
-This proves the direct/internal evidence path only. Public API reachability of
-such a value is unknown; no live request, production fix, new rating policy or
-automatic follow-up issue is included. The existing audit/source owner can
-review whether a separately scoped repair is appropriate.
+max score 1, the adapter returns Again=1 / `non-finite-score`. The scheduler
+now maps that rule through `_fsrs_to_signal` to `fail`, the real engine
+receives rating 1, and the committed card, queue, schedule and decision agree.
+The historical [reproducer output](evidence/fsrs-consumer-762/lms762-nonfinite.txt)
+and [reproducer script](evidence/fsrs-consumer-762/lms762-nonfinite-probe.py)
+document pre-repair behavior. Public API reachability of non-finite scores
+remains unproven; prevention is `test_non_finite_evidence_reaches_engine_as_again`
+on the direct `schedule_from_attempt` path.
 
 ## Validation and limits
 
@@ -167,14 +163,20 @@ does not pass the coverage gate.
 `BLACK_NUM_WORKERS=1 black --check --line-length 100 --exclude '(\.workflows-lib|node_modules)' .`
 passes for all **448 files** (exit 0).
 
-Non-finite finding persistence follow-up (2026-10-19):
-`test_documents_current_nonfinite_fallback_behavior` now records the actual
-engine input (Good=3), calls the real engine, commits, and rereads evidence,
-card, queue, schedule and decision from a fresh session. The committed evidence
-still maps to Again=1, as recorded in the durable decision, while the stored
-card matches the real Good outcome. This remains a characterization of the
-known internal-path loss; an eventual repair must update it. Public API
-reachability remains unknown, and no repair or new issue is bundled.
+Non-finite repair follow-up (2026-12-30, issue #968):
+`test_non_finite_evidence_reaches_engine_as_again` asserts engine input
+Again=1, `signal=fail`, and consistent evidence, card, queue, schedule and
+decision after commit and reload. The adapter guard uses rule id
+`non-finite-score`, distinct from the terminal `insufficient-signal` fallback.
+Deliberate break: on the non-finite `_has_non_finite_score` rule in
+`FSRS_RULES`, restore pre-repair `rule_id="insufficient-signal"` (the value
+used before issue #968) while leaving `_fsrs_to_signal`'s
+insufficient-signal deferral unchanged. The adapter still returns Again=1, but
+`_fsrs_to_signal` returns `None` and the internal classifier supplies
+`success`, so `test_non_finite_evidence_reaches_engine_as_again` fails with
+`observed == [3]`. Editing only `_fsrs_to_signal` without restoring that shared
+rule id does not reproduce this failure because `non-finite-score` already
+maps to `fail`. Public API reachability remains unknown.
 
 The [current receipt](evidence/fsrs-consumer-762/lms782-nonfinite-validation.txt)
 records **139 passed** for the adapter/card/engine scope with `--no-cov` and

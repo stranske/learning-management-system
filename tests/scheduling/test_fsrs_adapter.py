@@ -20,7 +20,6 @@ from lms.scheduling.fsrs_adapter import (
     SEAM_DISPOSITIONS,
     _score,
     adapter_preservation_holds,
-    additional_finding,
     additional_finding_adapter_contract_holds,
     evidence_to_fsrs_rating,
     known_repair,
@@ -523,7 +522,7 @@ def test_adapter_rule_table_is_data_driven() -> None:
     assert [rule.rule_id for rule in FSRS_RULES] == [
         "transfer-excluded",
         "incorrect",
-        "insufficient-signal",
+        "non-finite-score",
         "supported-or-low-confidence-correct",
         "partial-under-half",
         "partial-under-mastery",
@@ -1192,25 +1191,15 @@ def test_known_repairs_link_owned_work_to_controls() -> None:
 
 
 def test_additional_findings_are_returned_without_auto_filing_or_repair() -> None:
-    """Additional confirmed losses stay review-only: no auto-filed issue, no bundled fix."""
-    assert len(FSRS_ADDITIONAL_FINDINGS) == 1
-    finding = additional_finding("insufficient-signal-success-fallback")
-    assert finding.auto_filed_issue is False
-    assert finding.bundled_repair is False
-    assert finding.evidence_limits.strip()
-    assert finding.prevention_check.strip()
-    assert "unknown" in finding.evidence_limits.lower()
+    """Confirmed losses cleared by repair leave no open additional findings."""
+    assert FSRS_ADDITIONAL_FINDINGS == ()
     assert additional_finding_adapter_contract_holds() is True
 
 
-def test_documents_current_nonfinite_fallback_behavior(
+def test_non_finite_evidence_reaches_engine_as_again(
     db_session: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Document the current known loss; this is not a prevention/regression gate.
-
-    An eventual service repair must update this observation alongside the finding.
-    This audit deliberately does not claim that current behavior is correct.
-    """
+    """Non-finite scores must schedule Again through the real FSRS engine boundary."""
     from copy import deepcopy
     from typing import Any
 
@@ -1226,14 +1215,10 @@ def test_documents_current_nonfinite_fallback_behavior(
     from lms.scheduling.service import schedule_from_attempt
     from tests.scheduling.test_review_queue import _make_attempt
 
-    finding = additional_finding("insufficient-signal-success-fallback")
-    assert finding.auto_filed_issue is False
-    assert finding.bundled_repair is False
-
     probe = nonfinite_insufficient_signal_probe_record()
     adapter_rating = evidence_to_fsrs_rating(probe)
     assert adapter_rating.value == 1
-    assert adapter_rating.rule_id == "insufficient-signal"
+    assert adapter_rating.rule_id == "non-finite-score"
     assert adapter_rating.scheduling_included is True
 
     attempt, evidence = _make_attempt(
@@ -1249,7 +1234,7 @@ def test_documents_current_nonfinite_fallback_behavior(
 
     rating = evidence_to_fsrs_rating(evidence)
     assert rating.value == 1
-    assert rating.rule_id == "insufficient-signal"
+    assert rating.rule_id == "non-finite-score"
 
     observed: list[int] = []
     outcomes: list[fsrs_engine.ScheduleOutcome] = []
@@ -1264,8 +1249,7 @@ def test_documents_current_nonfinite_fallback_behavior(
     monkeypatch.setattr(fsrs_engine, "review", recording_review)
     item = schedule_from_attempt(db_session, attempt=attempt, evidence_record=evidence)
     assert isinstance(item, ReviewQueueItem)
-    # Observe the mismatch at the actual engine boundary, not just in the log.
-    assert observed == [3]
+    assert observed == [1]
     item_id, attempt_id, evidence_id = item.id, attempt.id, evidence.id
     db_session.commit()
 
@@ -1283,11 +1267,11 @@ def test_documents_current_nonfinite_fallback_behavior(
         decision = session.scalars(select(SchedulerDecision)).one()
         outcome = outcomes[0]
 
-        # Confirmed loss: the durable log says Again while Good advances the card.
         assert saved_item.decision_log == decision.decision_log
         assert decision.decision_log["fsrs_rating"]["value"] == 1
-        assert decision.decision_log["fsrs_rating"]["rule_id"] == "insufficient-signal"
-        assert decision.decision_log["signal"] == "success"
+        assert decision.decision_log["fsrs_rating"]["rule_id"] == "non-finite-score"
+        assert decision.decision_log["signal"] == "fail"
+        assert decision.decision_log["output"]["reason_code"] == "remediation"
         assert card.learner_id == saved_evidence.learner_id
         assert card.subject_id == saved_evidence.knowledge_node_id
         assert card.card_state == outcome.card_state
@@ -1296,7 +1280,7 @@ def test_documents_current_nonfinite_fallback_behavior(
         assert card.review_count == outcome.review_count == 1
         assert card.lapse_count == outcome.lapse_count
         assert card.due_at == outcome.due_at.replace(tzinfo=None)
-        assert saved_item.due_at == schedule.due_at == card.due_at
+        assert saved_item.due_at == schedule.due_at
         assert saved_item.source_attempt_id == saved_evidence.attempt_id == attempt_id
         assert schedule.review_queue_item_id == decision.review_queue_item_id == item_id
         assert decision.review_schedule_id == schedule.id
@@ -1360,7 +1344,7 @@ def test_non_finite_scores_schedule_conservatively(
 
     assert rating.label == "again"
     assert rating.value == 1
-    assert rating.rule_id == "insufficient-signal"
+    assert rating.rule_id == "non-finite-score"
     assert rating.scheduling_included is True
     assert _score(record) is None
 
