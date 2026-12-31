@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import urllib.request
+from collections.abc import Callable
 from http.client import HTTPMessage
 from pathlib import Path
 from typing import IO
@@ -46,6 +47,21 @@ from lms.sources.repository import scan_source_references
 URL_FETCH_TIMEOUT_SECONDS = 30
 
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def _positive_int_at_least(minimum: int) -> Callable[[str], int]:
+    """Argparse type factory for integers with a lower bound."""
+
+    def convert(value: str) -> int:
+        try:
+            parsed = int(value, 10)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+        if parsed < minimum:
+            raise argparse.ArgumentTypeError(f"must be at least {minimum}")
+        return parsed
+
+    return convert
 
 
 class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -379,6 +395,22 @@ def main() -> None:
         help="source reference id to include (repeat for multiple sources)",
     )
 
+    review_queue_parser = subparsers.add_parser(
+        "review-queue", help="review queue maintenance for learners"
+    )
+    review_queue_sub = review_queue_parser.add_subparsers(dest="review_queue_command")
+    mark_stale_parser = review_queue_sub.add_parser(
+        "mark-stale",
+        help="classify overdue pending items as stale for one learner (idempotent)",
+    )
+    mark_stale_parser.add_argument("--learner-id", required=True, metavar="ID")
+    mark_stale_parser.add_argument(
+        "--stale-after-days",
+        type=_positive_int_at_least(1),
+        default=None,
+        help="override stale threshold days (default: scheduler policy default)",
+    )
+
     # auth subcommands — bootstrap users for the deployed (AUTH_REQUIRED=true)
     # instance. See docs/architecture/auth.md.
     maintenance_parser = subparsers.add_parser(
@@ -700,6 +732,10 @@ def main() -> None:
         _dispatch_maintenance(args, parser=maintenance_parser)
         return
 
+    if args.command == "review-queue":
+        _dispatch_review_queue(args, parser=review_queue_parser)
+        return
+
     if args.command == "auth":
         _dispatch_auth(args, parser=auth_parser)
         return
@@ -725,6 +761,24 @@ def _resolve_password(value: str | None) -> str:
             raise SystemExit("password cannot be empty")
         return first
     return value
+
+
+def _dispatch_review_queue(args: argparse.Namespace, *, parser: argparse.ArgumentParser) -> None:
+    """Dispatch ``lms review-queue ...`` subcommands."""
+    from lms.scheduling.service import DEFAULT_STALE_AFTER_DAYS, classify_stale_review_queue_items
+
+    if args.review_queue_command != "mark-stale":
+        parser.error("review-queue requires a subcommand")
+    stale_after_days = (
+        DEFAULT_STALE_AFTER_DAYS if args.stale_after_days is None else args.stale_after_days
+    )
+    with session_scope() as session:
+        marked = classify_stale_review_queue_items(
+            session,
+            learner_id=args.learner_id,
+            stale_after_days=stale_after_days,
+        )
+    print(f"marked_stale={marked} learner_id={args.learner_id}")
 
 
 def _dispatch_maintenance(args: argparse.Namespace, *, parser: argparse.ArgumentParser) -> None:

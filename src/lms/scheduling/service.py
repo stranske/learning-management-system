@@ -38,7 +38,7 @@ from lms.scheduling.fsrs_adapter import (
     FSRSRating,
     evidence_to_fsrs_rating,
 )
-from lms.scheduling.models import RemediationTrigger, ReviewQueueItem
+from lms.scheduling.models import RemediationTrigger, ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
     count_review_completions_for_scope_on_local_day,
     create_remediation_trigger,
@@ -444,8 +444,31 @@ def mark_stale_queue_items(
                 "original_due_at": original_due_at.isoformat(),
             },
         )
+        schedules = session.scalars(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        for schedule in schedules:
+            schedule.schedule_state = "stale"
+            schedule.reason_code = "stale"
+            schedule.updated_at = decision_now
     session.flush()
     return len(items)
+
+
+def classify_stale_review_queue_items(
+    session: Session,
+    *,
+    learner_id: str,
+    stale_after_days: int = DEFAULT_STALE_AFTER_DAYS,
+    now: datetime | None = None,
+) -> int:
+    """Run stale classification before queue reads; safe to call repeatedly."""
+    return mark_stale_queue_items(
+        session,
+        learner_id=learner_id,
+        stale_after_days=stale_after_days,
+        now=now,
+    )
 
 
 def apply_resume_ramp(

@@ -14,11 +14,16 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lms.auth.models import utc_now
-from lms.scheduling.models import ReviewQueueItem
+from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
+from lms.scheduling.repository import (
+    re_engage_stale_review_queue_item,
+    retire_stale_review_queue_item,
+)
 from lms.scheduling.service import (
     ReviewQueueOverview,
     SchedulerSettings,
     apply_resume_ramp,
+    classify_stale_review_queue_items,
     freeze_due_items_for_pause,
     get_review_queue_overview,
     mark_stale_queue_items,
@@ -134,6 +139,170 @@ def test_stale_item_is_flagged(db_session: Session) -> None:
     assert "Re-engage it, retire it, or adjust the learning goal" in stale.reason_explanation
     assert stale.decision_log["events"][-1]["rule"] == "mark-stale"
     assert fresh.reason_code == "new-learning"
+
+
+def test_stale_item_updates_linked_review_schedule(db_session: Session) -> None:
+    """Marking stale keeps the durable review schedule in the stale state."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    stale = seed_new_learning_item(
+        db_session,
+        learner_id="learner-stale-schedule",
+        knowledge_node_id="node-old-schedule",
+        now=fixed_now - timedelta(days=90),
+    )
+
+    mark_stale_queue_items(
+        db_session,
+        learner_id="learner-stale-schedule",
+        stale_after_days=45,
+        now=fixed_now,
+    )
+
+    schedule = db_session.scalar(
+        select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == stale.id)
+    )
+    assert schedule is not None
+    assert schedule.schedule_state == "stale"
+    assert schedule.reason_code == "stale"
+
+
+# <!-- deliberate-break: test=tests/scheduling/test_sustainability.py::test_stale_classification_appends_single_mark_stale_event_when_run_twice test-file=tests/scheduling/test_sustainability.py break-file=src/lms/scheduling/service.py -->
+def test_stale_classification_appends_single_mark_stale_event_when_run_twice(
+    db_session: Session,
+) -> None:
+    """Repeated stale classification must not append duplicate mark-stale events."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    stale = seed_new_learning_item(
+        db_session,
+        learner_id="learner-stale-idempotent",
+        knowledge_node_id="node-idempotent",
+        now=fixed_now - timedelta(days=90),
+    )
+
+    assert (
+        classify_stale_review_queue_items(
+            db_session, learner_id="learner-stale-idempotent", now=fixed_now
+        )
+        == 1
+    )
+    assert (
+        classify_stale_review_queue_items(
+            db_session, learner_id="learner-stale-idempotent", now=fixed_now
+        )
+        == 0
+    )
+
+    mark_events = [
+        event
+        for event in stale.decision_log.get("events", [])
+        if isinstance(event, dict) and event.get("rule") == "mark-stale"
+    ]
+    assert len(mark_events) == 1
+
+
+def test_stale_re_engage_and_retire_update_schedules_without_successful_review(
+    db_session: Session,
+) -> None:
+    """Re-engage and retire persist schedule changes without review-queue-complete events."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    reengage_item = seed_new_learning_item(
+        db_session,
+        learner_id="learner-reengage",
+        knowledge_node_id="node-reengage",
+        now=fixed_now - timedelta(days=90),
+    )
+    retire_item = seed_new_learning_item(
+        db_session,
+        learner_id="learner-retire",
+        knowledge_node_id="node-retire",
+        now=fixed_now - timedelta(days=90),
+    )
+    mark_stale_queue_items(db_session, learner_id="learner-reengage", now=fixed_now)
+    mark_stale_queue_items(db_session, learner_id="learner-retire", now=fixed_now)
+
+    re_engage_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=reengage_item.id,
+        actor_id="user-1",
+    )
+    retire_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=retire_item.id,
+        actor_id="user-1",
+    )
+    db_session.commit()
+
+    reengage_schedule = db_session.scalar(
+        select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == reengage_item.id)
+    )
+    retire_schedule = db_session.scalar(
+        select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == retire_item.id)
+    )
+    assert reengage_item.reason_code == "new-learning"
+    assert reengage_schedule is not None and reengage_schedule.schedule_state == "scheduled"
+    assert retire_item.status == "skipped"
+    assert retire_schedule is not None and retire_schedule.schedule_state == "skipped"
+    complete_events = [
+        event
+        for item in (reengage_item, retire_item)
+        for event in item.decision_log.get("events", [])
+        if isinstance(event, dict) and event.get("rule") == "review-queue-complete"
+    ]
+    assert complete_events == []
+
+
+def test_stale_re_engage_and_retire_are_idempotent(db_session: Session) -> None:
+    """Repeated re-engage or retire after success does not raise or append duplicate events."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    reengage_item = seed_new_learning_item(
+        db_session,
+        learner_id="learner-reengage-idempotent",
+        knowledge_node_id="node-reengage-idempotent",
+        now=fixed_now - timedelta(days=90),
+    )
+    retire_item = seed_new_learning_item(
+        db_session,
+        learner_id="learner-retire-idempotent",
+        knowledge_node_id="node-retire-idempotent",
+        now=fixed_now - timedelta(days=90),
+    )
+    mark_stale_queue_items(db_session, learner_id="learner-reengage-idempotent", now=fixed_now)
+    mark_stale_queue_items(db_session, learner_id="learner-retire-idempotent", now=fixed_now)
+
+    re_engage_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=reengage_item.id,
+        actor_id="user-1",
+    )
+    re_engage_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=reengage_item.id,
+        actor_id="user-1",
+    )
+    retire_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=retire_item.id,
+        actor_id="user-1",
+    )
+    retire_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=retire_item.id,
+        actor_id="user-1",
+    )
+    db_session.commit()
+
+    reengage_events = [
+        event
+        for event in reengage_item.decision_log.get("events", [])
+        if isinstance(event, dict) and event.get("rule") == "stale-re-engage"
+    ]
+    retire_events = [
+        event
+        for event in retire_item.decision_log.get("events", [])
+        if isinstance(event, dict) and event.get("rule") == "stale-retired"
+    ]
+    assert len(reengage_events) == 1
+    assert len(retire_events) == 1
 
 
 def test_stale_items_sort_behind_fresh_items(db_session: Session) -> None:
