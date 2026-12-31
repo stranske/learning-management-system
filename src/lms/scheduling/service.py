@@ -38,7 +38,7 @@ from lms.scheduling.fsrs_adapter import (
     FSRSRating,
     evidence_to_fsrs_rating,
 )
-from lms.scheduling.models import RemediationTrigger, ReviewQueueItem
+from lms.scheduling.models import RemediationTrigger, ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
     count_review_completions_for_scope_on_local_day,
     create_remediation_trigger,
@@ -368,6 +368,46 @@ def _append_decision_event(item: ReviewQueueItem, event: dict[str, Any]) -> None
     item.decision_log = log
 
 
+def _normalize_due_at(value: datetime) -> datetime:
+    """Compare and persist due times in UTC regardless of tz-aware input."""
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _due_at_from_decision_log(value: str) -> datetime:
+    """Parse an ISO due timestamp stored on a decision-log event."""
+    return _normalize_due_at(datetime.fromisoformat(value))
+
+
+def _latest_decision_event(item: ReviewQueueItem, rule: str) -> dict[str, Any] | None:
+    """Return the newest decision-log event with ``rule``, if any."""
+    events = list((item.decision_log or {}).get("events", []))
+    for raw_event in reversed(events):
+        if not isinstance(raw_event, dict):
+            continue
+        event: dict[str, Any] = raw_event
+        if event.get("rule") == rule:
+            return event
+    return None
+
+
+def _sync_review_schedules_for_queue_item(session: Session, item: ReviewQueueItem) -> int:
+    """Align scheduled ``ReviewSchedule`` rows with the queue item's ``due_at``."""
+    target_due_at = _normalize_due_at(item.due_at)
+    changed = 0
+    for schedule in session.scalars(
+        select(ReviewSchedule).where(
+            ReviewSchedule.review_queue_item_id == item.id,
+            ReviewSchedule.schedule_state == "scheduled",
+        )
+    ):
+        if _normalize_due_at(schedule.due_at) != target_due_at:
+            schedule.due_at = target_due_at
+            changed += 1
+    return changed
+
+
 def start_learner_review_pause(
     session: Session,
     *,
@@ -415,6 +455,7 @@ def end_learner_review_pause(
         raise ValueError("no active review pause")
     learner.review_pause_started_at = None
     learner.review_pause_until = None
+    restore_pause_frozen_due_times(session, learner_id=learner_id, now=decision_now)
     ramped_count = apply_resume_ramp(
         session,
         learner_id=learner_id,
@@ -422,6 +463,44 @@ def end_learner_review_pause(
         now=decision_now,
     )
     return learner, ramped_count
+
+
+def restore_pause_frozen_due_times(
+    session: Session,
+    *,
+    learner_id: str,
+    now: datetime | None = None,
+) -> int:
+    """Restore ``due_at`` from the latest ``pause-freeze`` event before resume ramp."""
+    decision_now = now or utc_now()
+    items = list(session.scalars(_pending_queue_statement(learner_id=learner_id, scope=None)))
+    restored = 0
+    for item in items:
+        if item.reason_code == "stale":
+            continue
+        freeze_event = _latest_decision_event(item, "pause-freeze")
+        if freeze_event is None:
+            continue
+        pause_until = _due_at_from_decision_log(freeze_event["pause_until"])
+        original_due_at = _due_at_from_decision_log(freeze_event["original_due_at"])
+        if _normalize_due_at(item.due_at) != pause_until:
+            continue
+        if _normalize_due_at(item.due_at) == original_due_at:
+            continue
+        item.due_at = original_due_at
+        _append_decision_event(
+            item,
+            {
+                "rule": "pause-unfreeze",
+                "at": decision_now.isoformat(),
+                "original_due_at": original_due_at.isoformat(),
+                "pause_until": pause_until.isoformat(),
+            },
+        )
+        _sync_review_schedules_for_queue_item(session, item)
+        restored += 1
+    session.flush()
+    return restored
 
 
 def freeze_due_items_for_pause(
@@ -527,7 +606,8 @@ def apply_resume_ramp(
     for index, item in enumerate(due_items):
         day_offset = index // daily_cap
         target_due_at = decision_now + timedelta(days=day_offset)
-        if item.due_at != target_due_at:
+        target_due_at = _normalize_due_at(target_due_at)
+        if _normalize_due_at(item.due_at) != target_due_at:
             original_due_at = item.due_at
             item.due_at = target_due_at
             _append_decision_event(
@@ -540,6 +620,7 @@ def apply_resume_ramp(
                     "new_due_at": target_due_at.isoformat(),
                 },
             )
+            _sync_review_schedules_for_queue_item(session, item)
             changed += 1
     session.flush()
     return changed

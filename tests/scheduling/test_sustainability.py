@@ -7,24 +7,33 @@ exercise the capped learner-visible queue after stale marking.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from lms.auth.models import utc_now
-from lms.scheduling.models import ReviewQueueItem
+from lms.auth.models import User, utc_now
+from lms.learners.models import Learner
+from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
 from lms.scheduling.service import (
     ReviewQueueOverview,
     SchedulerSettings,
     apply_resume_ramp,
+    end_learner_review_pause,
     freeze_due_items_for_pause,
     get_review_queue_overview,
     mark_stale_queue_items,
     seed_new_learning_item,
+    start_learner_review_pause,
 )
 from tests.knowledge_nodes import add_knowledge_nodes
+
+
+def _aware_due_at(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def _personal_overview(session: Session, *, learner_id: str, **kwargs: Any) -> ReviewQueueOverview:
@@ -103,6 +112,49 @@ def test_pause_freezes_due_times_and_resume_ramps_items(db_session: Session) -> 
     assert due_dates.count(resume_now) == 2
     assert due_dates.count(resume_now + timedelta(days=1)) == 2
     assert all(item.decision_log["events"][-1]["rule"] == "resume-ramp" for item in items)
+
+
+def test_early_resume_restores_frozen_items_before_ramp(db_session: Session) -> None:
+    """Ending pause before ``pause_until`` still ramps frozen backlog gradually."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    early_resume = fixed_now + timedelta(days=3)
+    db_session.add(User(id="user-early", username="early", display_name="Early"))
+    db_session.add(Learner(id="learner-early", user_id="user-early", display_name="Early learner"))
+    items = [
+        seed_new_learning_item(
+            db_session,
+            learner_id="learner-early",
+            knowledge_node_id=f"node-{index}",
+            now=fixed_now - timedelta(days=index + 1),
+        )
+        for index in range(4)
+    ]
+    start_learner_review_pause(
+        db_session,
+        learner_id="learner-early",
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+
+    _, ramped = end_learner_review_pause(
+        db_session,
+        learner_id="learner-early",
+        resume_daily_cap=2,
+        now=early_resume,
+    )
+
+    assert ramped == 4
+    due_dates = [item.due_at for item in items]
+    assert due_dates.count(early_resume) == 2
+    assert due_dates.count(early_resume + timedelta(days=1)) == 2
+    for item in items:
+        assert item.decision_log["events"][-1]["rule"] == "resume-ramp"
+        schedule = db_session.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None
+        assert _aware_due_at(schedule.due_at) == _aware_due_at(item.due_at)
 
 
 def test_stale_item_is_flagged(db_session: Session) -> None:
