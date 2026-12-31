@@ -300,3 +300,172 @@ def test_default_authoring_assist_bundle_imports_prompt_version_and_source_links
             assert imported_snapshots == original_snapshots
     finally:
         engine.dispose()
+
+
+def test_apply_rejects_invalid_knowledge_edge_bundle_without_side_effects(
+    tmp_path: Path, db_session: Session
+) -> None:
+    from lms.export_import import ExportImportError
+    from lms.graphs.models import KnowledgeEdge, KnowledgeNode
+
+    path = tmp_path / "bad-edge.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "type": "KnowledgeNode",
+                "schema_version": 1,
+                "record": {
+                    "id": "node-src",
+                    "title": "Source",
+                    "knowledge_type": "conceptual",
+                    "ownership_scope": "personal",
+                    "status": "published",
+                    "provenance": "manual",
+                },
+            },
+            {
+                "type": "KnowledgeNode",
+                "schema_version": 1,
+                "record": {
+                    "id": "node-tgt",
+                    "title": "Target",
+                    "knowledge_type": "conceptual",
+                    "ownership_scope": "institutional",
+                    "status": "published",
+                    "provenance": "manual",
+                },
+            },
+            {
+                "type": "KnowledgeEdge",
+                "schema_version": 1,
+                "record": {
+                    "id": "edge-bad",
+                    "source_node_id": "node-src",
+                    "target_node_id": "node-tgt",
+                    "edge_type": "prerequisite",
+                    "source_scope": "personal",
+                    "target_scope": "personal",
+                    "is_graph_reference": False,
+                    "status": "published",
+                },
+            },
+        ],
+    )
+
+    with pytest.raises(ExportImportError):
+        import_jsonl(db_session, path, dry_run=False)
+
+    assert db_session.query(KnowledgeNode).count() == 0
+    assert db_session.query(KnowledgeEdge).count() == 0
+
+
+def test_import_round_trips_same_scope_prerequisite_and_graph_reference(
+    tmp_path: Path, db_session: Session
+) -> None:
+    from sqlalchemy import create_engine
+
+    from lms.db.base import Base
+    from lms.graphs.models import KnowledgeEdge, KnowledgeNode
+    from lms.graphs.repository import list_knowledge_edges
+
+    path = tmp_path / "graph-edges.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "type": "KnowledgeNode",
+                "schema_version": 1,
+                "record": {
+                    "id": "node-parent",
+                    "title": "Parent",
+                    "knowledge_type": "conceptual",
+                    "ownership_scope": "personal",
+                    "status": "published",
+                    "provenance": "manual",
+                },
+            },
+            {
+                "type": "KnowledgeNode",
+                "schema_version": 1,
+                "record": {
+                    "id": "node-child",
+                    "title": "Child",
+                    "knowledge_type": "conceptual",
+                    "ownership_scope": "personal",
+                    "status": "published",
+                    "provenance": "manual",
+                },
+            },
+            {
+                "type": "KnowledgeNode",
+                "schema_version": 1,
+                "record": {
+                    "id": "node-inst",
+                    "title": "Institutional",
+                    "knowledge_type": "conceptual",
+                    "ownership_scope": "institutional",
+                    "status": "published",
+                    "provenance": "manual",
+                },
+            },
+            {
+                "type": "KnowledgeEdge",
+                "schema_version": 1,
+                "record": {
+                    "id": "edge-prereq",
+                    "source_node_id": "node-parent",
+                    "target_node_id": "node-child",
+                    "edge_type": "prerequisite",
+                    "source_scope": "personal",
+                    "target_scope": "personal",
+                    "is_graph_reference": False,
+                    "status": "published",
+                },
+            },
+            {
+                "type": "KnowledgeEdge",
+                "schema_version": 1,
+                "record": {
+                    "id": "edge-ref",
+                    "source_node_id": "node-child",
+                    "target_node_id": "node-inst",
+                    "edge_type": "prerequisite",
+                    "source_scope": "personal",
+                    "target_scope": "institutional",
+                    "is_graph_reference": True,
+                    "status": "published",
+                },
+            },
+        ],
+    )
+
+    import_jsonl(db_session, path, dry_run=True)
+    import_jsonl(db_session, path, dry_run=False)
+    db_session.commit()
+
+    prereq = db_session.get(KnowledgeEdge, "edge-prereq")
+    reference = db_session.get(KnowledgeEdge, "edge-ref")
+    assert prereq is not None
+    assert reference is not None
+    assert prereq.is_graph_reference is False
+    assert reference.is_graph_reference is True
+
+    personal_edges = list_knowledge_edges(db_session, scope="personal")
+    assert {edge.id for edge in personal_edges} == {"edge-prereq", "edge-ref"}
+    assert db_session.get(KnowledgeNode, "node-inst") is not None
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as destination:
+            bundle = tmp_path / "exported-graph.jsonl"
+            bundle.write_text("\n".join(export_jsonl(db_session)) + "\n", encoding="utf-8")
+            summary = import_jsonl(destination, bundle, dry_run=False)
+            destination.commit()
+
+            assert summary.counts["KnowledgeEdge"] == 2
+            round_trip = list_knowledge_edges(destination, scope="personal")
+            assert {edge.id for edge in round_trip} == {"edge-prereq", "edge-ref"}
+    finally:
+        engine.dispose()
