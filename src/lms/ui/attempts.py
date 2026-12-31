@@ -95,6 +95,7 @@ def practice_next_route(
         )
 
     mastered_only = True
+    first_blocked_selection: PracticePromptSelection | None = None
     for goal in active_goals:
         selection = select_next_practice_prompt(session, learner_id=learner_id, goal_id=goal.id)
         if selection.all_goal_topics_mastered:
@@ -102,6 +103,8 @@ def practice_next_route(
         mastered_only = False
         if selection.prompt_id is not None:
             return _practice_next_surface(session, learner_id=learner_id, selection=selection)
+        if selection.blocking_topic_id is not None and first_blocked_selection is None:
+            first_blocked_selection = selection
 
     if mastered_only:
         return _practice_next_surface(
@@ -112,6 +115,12 @@ def practice_next_route(
                 prompt_id=None,
                 all_goal_topics_mastered=True,
             ),
+        )
+    if first_blocked_selection is not None:
+        return _practice_next_surface(
+            session,
+            learner_id=learner_id,
+            selection=first_blocked_selection,
         )
     return _practice_next_surface(
         session,
@@ -723,17 +732,6 @@ def _practice_next_surface(
         body = "".join(sections)
         return render_page("Practice next", body, active_path="/app/learner")
 
-    if selection.prompt_id is None:
-        sections.append(
-            "<p>No published practice prompt is available for the next topic in this goal.</p>"
-        )
-        body = "".join(sections)
-        return render_page("Practice next", body, active_path="/app/learner")
-
-    attempt_href = (
-        f"{ATTEMPTS_PATH}?learner_id={quote_plus(learner_id)}"
-        f"&prompt_id={quote_plus(selection.prompt_id)}"
-    )
     if selection.blocked_topic_title and selection.blocking_topic_title:
         sections.append(
             "<p>"
@@ -741,6 +739,24 @@ def _practice_next_surface(
             f"practise <strong>{escape(selection.blocking_topic_title)}</strong>."
             "</p>"
         )
+
+    if selection.prompt_id is None:
+        if selection.blocking_topic_title:
+            sections.append(
+                "<p>No published practice prompt is available for "
+                f"<strong>{escape(selection.blocking_topic_title)}</strong> yet.</p>"
+            )
+        else:
+            sections.append(
+                "<p>No published practice prompt is available for the next topic in this goal.</p>"
+            )
+        body = "".join(sections)
+        return render_page("Practice next", body, active_path="/app/learner")
+
+    attempt_href = (
+        f"{ATTEMPTS_PATH}?learner_id={quote_plus(learner_id)}"
+        f"&prompt_id={quote_plus(selection.prompt_id)}"
+    )
     sections.append(f'<p><a href="{attempt_href}">Start this practice prompt</a></p>')
     return render_page("Practice next", "".join(sections), active_path="/app/learner")
 

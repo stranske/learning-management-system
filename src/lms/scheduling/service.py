@@ -1109,7 +1109,11 @@ def select_next_practice_prompt(
     For each target node below ``mastery_threshold``, walk published
     prerequisite edges (source has the prerequisite, target is the prerequisite)
     and return the first unmastered prerequisite that has a published prompt.
-    When nothing blocks the target, return that target's own published prompt.
+    If an unmastered prerequisite blocks a target but no unmastered prerequisite
+    in its subgraph has a published prompt, do not fall back to that target's
+    own prompt; continue checking remaining unmastered targets for an actionable
+    prompt, and if none exists report the blocker with ``prompt_id=None``.
+    When nothing blocks a target, return that target's own published prompt.
     """
     if not math.isfinite(mastery_threshold) or not 0.0 <= mastery_threshold <= 1.0:
         raise ValueError("mastery_threshold must be a finite float between 0.0 and 1.0 (inclusive)")
@@ -1137,6 +1141,7 @@ def select_next_practice_prompt(
             all_goal_topics_mastered=True,
         )
 
+    first_promptless_blocker: PracticePromptSelection | None = None
     for target in unmastered_targets:
         blocked = _first_blocking_prerequisite(
             session,
@@ -1146,7 +1151,7 @@ def select_next_practice_prompt(
         if blocked is not None:
             blocking_id, prompt_id = blocked
             blocking_node = session.get(KnowledgeNode, blocking_id)
-            return PracticePromptSelection(
+            selection = PracticePromptSelection(
                 goal_id=goal_id,
                 prompt_id=prompt_id,
                 blocked_topic_id=target.id,
@@ -1156,10 +1161,17 @@ def select_next_practice_prompt(
                     blocking_node.title if blocking_node is not None else blocking_id
                 ),
             )
+            if prompt_id is not None:
+                return selection
+            if first_promptless_blocker is None:
+                first_promptless_blocker = selection
+            continue
         target_prompt_id = _published_prompt_id_for_node(session, target.id)
         if target_prompt_id is not None:
             return PracticePromptSelection(goal_id=goal_id, prompt_id=target_prompt_id)
 
+    if first_promptless_blocker is not None:
+        return first_promptless_blocker
     return PracticePromptSelection(goal_id=goal_id, prompt_id=None)
 
 
@@ -1207,15 +1219,22 @@ def _first_blocking_prerequisite(
     *,
     target_node: KnowledgeNode,
     is_mastered: Callable[[str], bool],
-) -> tuple[str, str] | None:
-    """Return (blocking_node_id, prompt_id) when a prerequisite blocks the target."""
+) -> tuple[str, str | None] | None:
+    """Return ``(blocking_node_id, prompt_id)`` when an unmastered prerequisite blocks the target.
+
+    Prefers the first unmastered prerequisite with a published prompt. When
+    unmastered prerequisites exist but none has a published prompt, returns
+    ``(first_unmastered_prereq_id, None)`` so the target stays blocked.
+    """
     # Nodes whose whole prerequisite subgraph was explored without finding a
-    # blocker; shared sub-DAGs (diamonds) are never expanded twice.
+    # published prompt; shared sub-DAGs (diamonds) are never expanded twice.
     explored: set[str] = set()
+    first_promptless_blocker: str | None = None
 
     def walk(
         current_id: str, current_scope: str, visited: frozenset[str]
     ) -> tuple[str, str] | None:
+        nonlocal first_promptless_blocker
         if current_id in visited:
             return None
         next_visited = frozenset({*visited, current_id})
@@ -1230,10 +1249,17 @@ def _first_blocking_prerequisite(
             prompt_id = _published_prompt_id_for_node(session, prereq_id)
             if prompt_id is not None:
                 return prereq_id, prompt_id
+            if first_promptless_blocker is None:
+                first_promptless_blocker = prereq_id
             deeper = walk(prereq_id, edge.target_scope, next_visited)
             if deeper is not None:
                 return deeper
         explored.add(current_id)
         return None
 
-    return walk(target_node.id, target_node.ownership_scope, frozenset())
+    found = walk(target_node.id, target_node.ownership_scope, frozenset())
+    if found is not None:
+        return found
+    if first_promptless_blocker is not None:
+        return first_promptless_blocker, None
+    return None
