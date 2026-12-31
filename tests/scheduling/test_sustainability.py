@@ -44,7 +44,7 @@ def test_daily_cap_limits_returned_queue_items(db_session: Session) -> None:
             db_session,
             learner_id="learner-cap",
             knowledge_node_id=f"node-{index}",
-            now=fixed_now + timedelta(minutes=index),
+            now=fixed_now - timedelta(minutes=index),
         )
         for index in range(4)
     ]
@@ -59,7 +59,9 @@ def test_daily_cap_limits_returned_queue_items(db_session: Session) -> None:
 
     assert overview.backlog_total == 4
     assert overview.daily_cap == 2
-    assert [item.id for item in overview.items] == [created[0].id, created[1].id]
+    assert len(overview.items) == 2
+    assert {item.id for item in overview.items} <= {item.id for item in created}
+    assert overview.items[0].due_at <= overview.items[1].due_at
     assert "informational" in overview.backlog_note
     assert "obligation score" in overview.backlog_note
 

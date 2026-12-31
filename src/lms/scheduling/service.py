@@ -15,9 +15,10 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from statistics import median
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
@@ -26,7 +27,7 @@ from lms.auth.models import utc_now
 from lms.evidence.models import Attempt, EvidenceRecord
 from lms.graphs.models import OWNERSHIP_SCOPES, KnowledgeNode
 from lms.graphs.repository import list_knowledge_edges
-from lms.learners.models import MASTERY_THRESHOLD
+from lms.learners.models import MASTERY_THRESHOLD, Learner
 from lms.learners.repository import get_learning_goal
 from lms.mastery.service import mastery_estimates_all_scopes
 from lms.prompts.models import Prompt
@@ -39,6 +40,7 @@ from lms.scheduling.fsrs_adapter import (
 )
 from lms.scheduling.models import RemediationTrigger, ReviewQueueItem
 from lms.scheduling.repository import (
+    count_review_completions_for_scope_on_local_day,
     create_remediation_trigger,
     create_review_queue_item,
     create_review_schedule,
@@ -316,6 +318,24 @@ def _count_prior_successful_reviews(
     return int(session.scalar(statement) or 0)
 
 
+def _local_day_bounds_utc(*, zone: ZoneInfo, instant: datetime) -> tuple[datetime, datetime]:
+    """Return UTC half-open bounds for the local calendar day containing ``instant``."""
+    aware = instant if instant.tzinfo is not None else instant.replace(tzinfo=UTC)
+    local = aware.astimezone(zone)
+    start_local = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_local = start_local + timedelta(days=1)
+    return start_local.astimezone(UTC), end_local.astimezone(UTC)
+
+
+def _learner_zone(learner: Learner | None) -> ZoneInfo:
+    """Resolve the learner's IANA timezone, falling back to UTC when invalid or missing."""
+    key = learner.timezone if learner is not None and learner.timezone else "UTC"
+    try:
+        return ZoneInfo(key)
+    except Exception:
+        return ZoneInfo("UTC")
+
+
 def _pending_queue_statement(*, learner_id: str, scope: OwnershipScope | None) -> Any:
     """Return the standard pending queue statement ordered by scheduler priority.
 
@@ -476,25 +496,55 @@ def get_review_queue_overview(
     scope: OwnershipScope,
     settings: SchedulerSettings | None = None,
     now: datetime | None = None,
+    page_limit: int | None = None,
 ) -> ReviewQueueOverview:
     """Return one scope's capped pending queue view without mutating queue state.
 
     Both ``backlog_total`` and the ``daily_cap`` slice are computed after the
     ownership-scope filter, so one scope's load never spends the other's cap.
+    Completed reviews earlier in the learner's local day reduce the remaining
+    allowance without changing ``daily_cap``.
     """
     if scope not in OWNERSHIP_SCOPES:
         raise ValueError(f"unknown ownership scope {scope!r}; expected one of {OWNERSHIP_SCOPES}")
     scheduler_settings = settings or SchedulerSettings()
+    decision_now = now or utc_now()
+    learner = session.get(Learner, learner_id)
+    zone = _learner_zone(learner)
+    day_start, day_end = _local_day_bounds_utc(zone=zone, instant=decision_now)
+    completed_today = count_review_completions_for_scope_on_local_day(
+        session,
+        learner_id=learner_id,
+        scope=scope,
+        day_start_utc=day_start,
+        day_end_utc=day_end,
+    )
+    remaining_allowance = max(0, scheduler_settings.daily_cap - completed_today)
     pending = _pending_queue_statement(learner_id=learner_id, scope=scope)
 
     backlog_total = int(
         session.scalar(select(func.count()).select_from(pending.order_by(None).subquery())) or 0
     )
-    items = list(session.scalars(pending.limit(scheduler_settings.daily_cap)))
+    due_pending = pending.where(ReviewQueueItem.due_at <= decision_now)
+    offer_limit = remaining_allowance
+    if page_limit is not None:
+        offer_limit = min(offer_limit, page_limit)
+    if offer_limit < 1:
+        items: list[ReviewQueueItem] = []
+    else:
+        items = list(session.scalars(due_pending.limit(offer_limit)))
+    if remaining_allowance < 1 and completed_today >= scheduler_settings.daily_cap:
+        allowance_note = (
+            f"Today's review allowance is complete ({scheduler_settings.daily_cap}). "
+            "More due work resumes on the next local day. "
+        )
+    elif remaining_allowance < scheduler_settings.daily_cap:
+        allowance_note = f"showing up to {remaining_allowance} more today. "
+    else:
+        allowance_note = f"showing up to {scheduler_settings.daily_cap} today. "
     backlog_note = (
-        f"{backlog_total} pending item(s); showing up to "
-        f"{scheduler_settings.daily_cap} today. The total is informational, not an "
-        "obligation score."
+        f"{backlog_total} pending item(s); {allowance_note}"
+        "The total is informational, not an obligation score."
     )
     return ReviewQueueOverview(
         items=items,

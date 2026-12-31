@@ -723,7 +723,7 @@ def test_feedback_next_review_shows_practiced_node(
             knowledge_node_id="node-1",
             reason_code="due-review",
             reason_explanation="First node review",
-            due_at=now + timedelta(days=1),
+            due_at=now - timedelta(minutes=2),
             decision_log={"test": True},
         )
         create_review_queue_item(
@@ -732,7 +732,7 @@ def test_feedback_next_review_shows_practiced_node(
             knowledge_node_id="node-2",
             reason_code="due-review",
             reason_explanation="Second node review",
-            due_at=now + timedelta(days=2),
+            due_at=now - timedelta(minutes=1),
             decision_log={"test": True},
         )
         session.commit()

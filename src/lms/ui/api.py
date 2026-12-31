@@ -1188,7 +1188,14 @@ def _dashboard_surface(
         for goal in goals
     }
     mastery = mastery_estimates_for_learner(session, learner_id, scope=ownership_scope)
-    review = get_review_queue_overview(session, learner_id=learner_id, scope=ownership_scope)
+    learner = session.get(Learner, learner_id)
+    saved_cap = learner.daily_item_cap if learner is not None else DEFAULT_DAILY_CAP
+    review = get_review_queue_overview(
+        session,
+        learner_id=learner_id,
+        scope=ownership_scope,
+        settings=SchedulerSettings(daily_cap=saved_cap),
+    )
     actions = list_feedback_actions(session, learner_id=learner_id, status="open")
     evidence = _recent_evidence(session, learner_id=learner_id)
     targets = list_capability_targets(session, learner_id=learner_id)

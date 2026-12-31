@@ -35,6 +35,7 @@ from lms.main import create_app
 from lms.scheduling import fsrs_engine
 from lms.scheduling.models import QUEUE_STATUSES, REASON_CODES, ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
+    complete_review_queue_item,
     count_review_queue_for_learner,
     create_review_queue_item,
     list_review_queue_for_learner,
@@ -989,3 +990,201 @@ def test_review_queue_reads_exclude_items_without_a_node(db_session: Session, sc
     assert count_review_queue_for_learner(db_session, learner_id="learner-scope", scope=scope) == 1
     assert overview.backlog_total == 1
     assert [item.id for item in overview.items] == pending[scope]
+
+
+def _seed_due_review_items(
+    session: Session,
+    *,
+    learner_id: str,
+    count: int,
+    fixed_now: datetime,
+    scope: str = "personal",
+    node_prefix: str = "cap-node",
+) -> list[ReviewQueueItem]:
+    """Seed ``count`` due-review items with distinct nodes."""
+    node_ids = [f"{node_prefix}-{index}" for index in range(count)]
+    add_knowledge_nodes(session, *node_ids, scope=scope)
+    items = []
+    for index, node_id in enumerate(node_ids):
+        items.append(
+            create_review_queue_item(
+                session,
+                learner_id=learner_id,
+                knowledge_node_id=node_id,
+                reason_code="due-review",
+                reason_explanation=f"Review {index}",
+                due_at=fixed_now - timedelta(minutes=count - index),
+                decision_log={"rule": "test-cap"},
+                priority=0.4,
+            )
+        )
+    session.commit()
+    return items
+
+
+def test_review_queue_api_defaults_to_learner_daily_item_cap(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parameterless pending reads use the saved cap; limit is pagination only."""
+    fixed_now = datetime(2026, 6, 1, 15, 0, 0, tzinfo=utc_now().tzinfo)
+    learner = Learner(id="learner-cap-api", user_id="user-cap", display_name="Cap learner")
+    learner.daily_item_cap = 3
+    db_session.add(learner)
+    _seed_due_review_items(db_session, learner_id=learner.id, count=5, fixed_now=fixed_now)
+    monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: fixed_now)
+
+    request_session_factory = sessionmaker(bind=db_session.get_bind(), expire_on_commit=False)
+
+    def override_session() -> Generator[Session]:
+        with request_session_factory() as request_session:
+            yield request_session
+
+    app = create_app(enable_local_identity_routes=False)
+    app.dependency_overrides[get_session] = override_session
+    with TestClient(app) as client:
+        default_resp = client.get(f"/learners/{learner.id}/review-queue")
+        assert default_resp.status_code == 200, default_resp.text
+        default_payload = default_resp.json()
+        assert default_payload["daily_cap"] == 3
+        assert default_payload["returned_count"] == 3
+        assert default_payload["backlog_total"] == 5
+        assert len(default_payload["items"]) == 3
+
+        paged_resp = client.get(f"/learners/{learner.id}/review-queue", params={"limit": 1})
+        paged_payload = paged_resp.json()
+        assert paged_payload["daily_cap"] == 3
+        assert paged_payload["returned_count"] == 1
+        assert len(paged_payload["items"]) == 1
+
+        override_resp = client.get(f"/learners/{learner.id}/review-queue", params={"daily_cap": 2})
+        override_payload = override_resp.json()
+        assert override_payload["daily_cap"] == 2
+        assert override_payload["returned_count"] == 2
+
+
+def test_review_queue_api_respects_completions_and_next_local_day(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Finishing today's allowance hides further due work until the next local day."""
+    tz = utc_now().tzinfo
+    day_one = datetime(2026, 6, 1, 18, 0, 0, tzinfo=tz)
+    day_two = datetime(2026, 6, 2, 8, 0, 0, tzinfo=tz)
+    learner = Learner(
+        id="learner-cap-day",
+        user_id="user-day",
+        display_name="Day learner",
+        daily_item_cap=3,
+        timezone="UTC",
+    )
+    db_session.add(learner)
+    items = _seed_due_review_items(db_session, learner_id=learner.id, count=5, fixed_now=day_one)
+    monkeypatch.setattr("lms.auth.models.utc_now", lambda: day_one)
+    monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: day_one)
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: day_one)
+
+    for item in items[:3]:
+        complete_review_queue_item(db_session, review_queue_item_id=item.id, actor_id="user-day")
+    db_session.commit()
+
+    overview_same_day = get_review_queue_overview(
+        db_session,
+        learner_id=learner.id,
+        scope="personal",
+        settings=SchedulerSettings(daily_cap=3),
+        now=day_one,
+    )
+    assert overview_same_day.daily_cap == 3
+    assert overview_same_day.backlog_total == 2
+    assert overview_same_day.items == []
+
+    overview_next_day = get_review_queue_overview(
+        db_session,
+        learner_id=learner.id,
+        scope="personal",
+        settings=SchedulerSettings(daily_cap=3),
+        now=day_two,
+    )
+    assert len(overview_next_day.items) == 2
+    assert overview_next_day.backlog_total == 2
+
+
+def test_review_queue_overview_includes_future_pending_in_backlog_only(
+    db_session: Session,
+) -> None:
+    """Future-due pending rows count in backlog but do not use today's allowance."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    learner = Learner(
+        id="learner-future", user_id="user-f", display_name="Future", daily_item_cap=2
+    )
+    db_session.add(learner)
+    due = _seed_due_review_items(
+        db_session, learner_id=learner.id, count=2, fixed_now=fixed_now, node_prefix="due"
+    )
+    future_node = "future-node"
+    add_knowledge_nodes(db_session, future_node)
+    create_review_queue_item(
+        db_session,
+        learner_id=learner.id,
+        knowledge_node_id=future_node,
+        reason_code="due-review",
+        reason_explanation="Tomorrow",
+        due_at=fixed_now + timedelta(days=1),
+        decision_log={"rule": "test-cap"},
+    )
+    db_session.commit()
+
+    overview = get_review_queue_overview(
+        db_session,
+        learner_id=learner.id,
+        scope="personal",
+        settings=SchedulerSettings(daily_cap=2),
+        now=fixed_now,
+    )
+    assert overview.backlog_total == 3
+    assert len(overview.items) == 2
+    assert {item.id for item in overview.items} == {due[0].id, due[1].id}
+
+
+def test_review_queue_cap_isolated_by_ownership_scope(
+    db_session: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Completions in one scope do not reduce the other scope's remaining allowance."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    learner = Learner(id="learner-scope-cap", user_id="user-sc", display_name="Scoped cap")
+    learner.daily_item_cap = 1
+    db_session.add(learner)
+    personal = _seed_due_review_items(
+        db_session,
+        learner_id=learner.id,
+        count=1,
+        fixed_now=fixed_now,
+        scope="personal",
+        node_prefix="pers",
+    )[0]
+    institutional_nodes = ["inst-cap-node"]
+    add_knowledge_nodes(db_session, *institutional_nodes, scope="institutional")
+    institutional = create_review_queue_item(
+        db_session,
+        learner_id=learner.id,
+        knowledge_node_id=institutional_nodes[0],
+        reason_code="due-review",
+        reason_explanation="Institutional",
+        due_at=fixed_now,
+        decision_log={"rule": "test-cap"},
+    )
+    db_session.commit()
+    monkeypatch.setattr("lms.auth.models.utc_now", lambda: fixed_now)
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: fixed_now)
+
+    complete_review_queue_item(db_session, review_queue_item_id=personal.id, actor_id="user-sc")
+    db_session.commit()
+
+    institutional_overview = get_review_queue_overview(
+        db_session,
+        learner_id=learner.id,
+        scope="institutional",
+        settings=SchedulerSettings(daily_cap=1),
+        now=fixed_now,
+    )
+    assert len(institutional_overview.items) == 1
+    assert institutional_overview.items[0].id == institutional.id
