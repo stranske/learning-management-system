@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -20,11 +22,22 @@ from lms.auth.models import User
 from lms.db.base import Base
 from lms.evidence.repository import create_evidence_record
 from lms.graphs.models import KnowledgeNode
-from lms.learners.models import LearningGoal
+from lms.learners.models import Learner, LearningGoal
 from lms.prompts.models import Prompt
 from lms.scheduling.models import ReviewQueueItem, SchedulerDecision
 from lms.settings import Settings
 from lms.sources.models import SourceReference
+from lms.sources.repository import create_source_reference, scan_source_references
+
+OTHER_SCOPE = {"personal": "institutional", "institutional": "personal"}
+
+
+def _learner() -> Learner:
+    return Learner(
+        id="learner-overview",
+        display_name="Overview Learner",
+        user=User(username="overview-owner", display_name="Overview Owner"),
+    )
 
 
 def test_overview_honors_ownership_scope_for_every_panel() -> None:
@@ -88,6 +101,28 @@ def test_overview_honors_ownership_scope_for_every_panel() -> None:
             source_visibility="public",
             drift_status="current",
         )
+        draft_sources = [
+            SourceReference(
+                id=f"source-{scope}-draft",
+                source_type="internal-note",
+                stable_locator=f"notes://{scope}-draft",
+                content_hash="d" * 64,
+                source_visibility="local-only",
+                drift_status="stale",
+            )
+            for scope in OTHER_SCOPE
+        ]
+        draft_nodes = [
+            KnowledgeNode(
+                id=f"node-{scope}-draft",
+                title=f"Draft {scope} node without prompts",
+                knowledge_type="factual",
+                ownership_scope=scope,
+                status="draft",
+                source_reference_id=f"source-{scope}-draft",
+            )
+            for scope in OTHER_SCOPE
+        ]
         prompt_personal = Prompt(
             id="prompt-personal-overview",
             target_node_id=node_personal.id,
@@ -157,6 +192,8 @@ def test_overview_honors_ownership_scope_for_every_panel() -> None:
             support_level="hint",
             decision_log={"scope": "institutional"},
         )
+        session.add(_learner())
+        session.flush()
         session.add_all(
             [
                 node_personal,
@@ -166,6 +203,7 @@ def test_overview_honors_ownership_scope_for_every_panel() -> None:
                 source_personal,
                 source_institutional,
                 source_unlinked,
+                *draft_sources,
                 prompt_personal,
                 prompt_institutional,
                 queue_personal,
@@ -174,6 +212,8 @@ def test_overview_honors_ownership_scope_for_every_panel() -> None:
                 decision_institutional,
             ]
         )
+        session.flush()
+        session.add_all(draft_nodes)
         session.flush()
         for node in (node_personal, node_institutional):
             create_evidence_record(
@@ -233,13 +273,149 @@ def test_overview_honors_ownership_scope_for_every_panel() -> None:
         }
         assert {row["id"] for row in personal_payload["source_drift"]} == {
             "source-personal-overview",
+            "source-personal-draft",
             "source-unlinked-overview",
         }
         assert {row["id"] for row in institutional_payload["source_drift"]} == {
             "source-institutional-overview",
+            "source-institutional-draft",
             "source-unlinked-overview",
         }
     finally:
         session.close()
         Base.metadata.drop_all(engine)
         engine.dispose()
+
+
+def _source_drift(session: Session, scope: str) -> list[dict[str, Any]]:
+    payload = learner_overview_route(
+        "learner-overview",
+        session,
+        current_user=User(username="local-inspect", display_name="Local Inspect", is_local=True),
+        settings=Settings(auth_required=False),
+        ownership_scope=scope,
+    )
+    rows: list[dict[str, Any]] = payload["source_drift"]
+    return rows
+
+
+def _node(scope: str, source_id: str | None = None) -> KnowledgeNode:
+    return KnowledgeNode(
+        title=f"{scope} node",
+        knowledge_type="factual",
+        ownership_scope=scope,
+        status="draft",
+        source_reference_id=source_id,
+    )
+
+
+def _source(source_id: str, captured_at: datetime | None = None) -> SourceReference:
+    return SourceReference(
+        id=source_id,
+        source_type="internal-note",
+        stable_locator=f"note://{source_id}",
+        content_hash="a" * 64,
+        captured_at=captured_at or datetime(2026, 5, 1, tzinfo=UTC),
+    )
+
+
+def _link_prompt(session: Session, source: SourceReference, scope: str) -> None:
+    """Link ``source`` to ``scope`` through a prompt only."""
+    session.add(_learner())
+    session.flush()
+    node = _node(scope)
+    goal = LearningGoal(
+        learner_id="learner-overview",
+        title=f"{scope} goal",
+        knowledge_type="factual",
+        ownership_scope=scope,
+    )
+    session.add_all([node, goal])
+    session.flush()
+    session.add(
+        Prompt(
+            target_node_id=node.id,
+            learning_goal_id=goal.id,
+            knowledge_type="factual",
+            intended_cognitive_action="recall",
+            demand_level="medium",
+            expected_answer_form="short-text",
+            status="draft",
+            authoring_method="human-authored",
+            authoring_actor="author-1",
+            source_references=[source],
+        )
+    )
+
+
+@pytest.mark.parametrize("scope", ["institutional", "personal"])
+def test_stale_source_linked_only_to_node_stays_in_node_scope(
+    db_session: Session, scope: str
+) -> None:
+    """A changed note attached to a prompt-less node shows only in that node's scope."""
+    reference = create_source_reference(
+        db_session,
+        source_type="internal-note",
+        stable_locator="note://research/calibration",
+        content="original note body",
+        actor_id="user:alice",
+    )
+    db_session.flush()
+    db_session.add(_node(scope, reference.id))
+    db_session.commit()
+    summary = scan_source_references(
+        db_session,
+        actor_id="system:test",
+        note_resolver=lambda ref: "changed note body",
+    )
+    db_session.commit()
+    assert summary.stale == 1
+
+    assert _source_drift(db_session, OTHER_SCOPE[scope]) == []
+    assert _source_drift(db_session, scope) == [
+        {
+            "id": reference.id,
+            "source_type": "internal-note",
+            "drift_status": "stale",
+            "source_visibility": reference.source_visibility,
+        }
+    ]
+
+
+@pytest.mark.parametrize("scope", ["personal", "institutional"])
+def test_out_of_scope_sources_do_not_crowd_out_in_scope_rows(
+    db_session: Session, scope: str
+) -> None:
+    """The 25-row limit applies after scoping, newest in-scope rows first."""
+    base = datetime(2026, 5, 1, tzinfo=UTC)
+    in_scope = [_source(f"in-{i:02}", base + timedelta(minutes=i)) for i in range(27)]
+    out_of_scope = [_source(f"out-{i:02}", base + timedelta(days=1, minutes=i)) for i in range(30)]
+    db_session.add_all([*in_scope, *out_of_scope])
+    db_session.flush()
+    db_session.add_all(_node(scope, source.id) for source in in_scope)
+    db_session.add_all(_node(OTHER_SCOPE[scope], source.id) for source in out_of_scope)
+    db_session.commit()
+
+    assert [row["id"] for row in _source_drift(db_session, scope)] == [
+        f"in-{i:02}" for i in range(26, 1, -1)
+    ]
+
+
+@pytest.mark.parametrize("prompt_scope", [None, "personal", "institutional"])
+def test_dual_scope_source_is_listed_once_per_panel(
+    db_session: Session, prompt_scope: str | None
+) -> None:
+    """Links in both scopes, repeated or of mixed kinds, yield one row per panel."""
+    source = _source("source-dual")
+    db_session.add(source)
+    db_session.flush()
+    if prompt_scope is None:
+        node_scopes = ["personal", "personal", "institutional", "institutional"]
+    else:
+        _link_prompt(db_session, source, prompt_scope)
+        node_scopes = [OTHER_SCOPE[prompt_scope]]
+    db_session.add_all(_node(scope, source.id) for scope in node_scopes)
+    db_session.commit()
+
+    for scope in OTHER_SCOPE:
+        assert [row["id"] for row in _source_drift(db_session, scope)] == ["source-dual"]
