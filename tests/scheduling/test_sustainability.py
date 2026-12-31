@@ -9,8 +9,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
+import pytest
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -20,6 +21,7 @@ from lms.export_import import export_jsonl, import_jsonl
 from lms.learners.models import Learner
 from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
+    complete_review_queue_item,
     re_engage_stale_review_queue_item,
     retire_stale_review_queue_item,
 )
@@ -42,6 +44,15 @@ def _aware_due_at(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=UTC)
     return value.astimezone(UTC)
+
+
+def _assert_overview_matches_schedules(session: Session, overview: ReviewQueueOverview) -> None:
+    for item in overview.items:
+        schedule = session.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None
+        assert _aware_due_at(schedule.due_at) == _aware_due_at(item.due_at)
 
 
 def _personal_overview(session: Session, *, learner_id: str, **kwargs: Any) -> ReviewQueueOverview:
@@ -307,6 +318,81 @@ def test_early_resume_restores_frozen_items_before_ramp(db_session: Session) -> 
         )
         assert schedule is not None
         assert _aware_due_at(schedule.due_at) == _aware_due_at(item.due_at)
+
+
+@pytest.mark.parametrize("resume_mode", ["early", "expired"])
+def test_resume_cap_two_exposes_four_frozen_items_over_two_days(
+    db_session: Session, resume_mode: Literal["early", "expired"]
+) -> None:
+    """Early resume and natural expiry both ramp two items per day with matching schedules."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    learner_id = f"learner-ramp-{resume_mode}"
+    db_session.add(
+        User(id=f"user-{resume_mode}", username=f"ramp-{resume_mode}", display_name="Ramp")
+    )
+    db_session.add(
+        Learner(id=learner_id, user_id=f"user-{resume_mode}", display_name="Ramp learner")
+    )
+    items = [
+        seed_new_learning_item(
+            db_session,
+            learner_id=learner_id,
+            knowledge_node_id=f"node-{index}",
+            now=fixed_now - timedelta(days=index + 1),
+        )
+        for index in range(4)
+    ]
+    start_learner_review_pause(
+        db_session,
+        learner_id=learner_id,
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    ramp_settings = SchedulerSettings(daily_cap=10, resume_daily_cap=2)
+
+    if resume_mode == "early":
+        day_one = fixed_now + timedelta(days=3)
+        end_learner_review_pause(
+            db_session,
+            learner_id=learner_id,
+            resume_daily_cap=2,
+            now=day_one,
+        )
+    else:
+        day_one = pause_until
+        _personal_overview(db_session, learner_id=learner_id, settings=ramp_settings, now=day_one)
+        learner = db_session.get(Learner, learner_id)
+        assert learner is not None
+        assert learner.review_pause_started_at is None
+        assert learner.review_pause_until is None
+
+    ramped_due_dates = sorted(_aware_due_at(item.due_at) for item in items)
+    assert ramped_due_dates.count(day_one) == 2
+    assert ramped_due_dates.count(day_one + timedelta(days=1)) == 2
+
+    overview_day_one = _personal_overview(
+        db_session, learner_id=learner_id, settings=ramp_settings, now=day_one
+    )
+    assert len(overview_day_one.items) == 2
+    _assert_overview_matches_schedules(db_session, overview_day_one)
+
+    for item in overview_day_one.items:
+        complete_review_queue_item(
+            db_session, review_queue_item_id=item.id, actor_id=f"user-{resume_mode}"
+        )
+    db_session.flush()
+
+    day_two = day_one + timedelta(days=1)
+    overview_day_two = _personal_overview(
+        db_session, learner_id=learner_id, settings=ramp_settings, now=day_two
+    )
+    assert len(overview_day_two.items) == 2
+    _assert_overview_matches_schedules(db_session, overview_day_two)
+    day_one_ids = {item.id for item in overview_day_one.items}
+    day_two_ids = {item.id for item in overview_day_two.items}
+    assert day_one_ids.isdisjoint(day_two_ids)
+    assert day_one_ids | day_two_ids == {item.id for item in items}
 
 
 def test_stale_item_is_flagged(db_session: Session) -> None:

@@ -548,6 +548,34 @@ def end_learner_review_pause(
     return learner, ramped_count
 
 
+def maybe_finalize_expired_review_pause(
+    session: Session,
+    *,
+    learner_id: str,
+    resume_daily_cap: int = DEFAULT_RESUME_DAILY_CAP,
+    now: datetime | None = None,
+) -> int:
+    """Apply resume ramp when ``pause_until`` has passed but the window is still stored."""
+    decision_now = now or utc_now()
+    learner = session.get(Learner, learner_id)
+    if learner is None:
+        return 0
+    if learner.review_pause_started_at is None or learner.review_pause_until is None:
+        return 0
+    pause_until = _normalize_due_at(learner.review_pause_until)
+    if decision_now < pause_until:
+        return 0
+    learner.review_pause_started_at = None
+    learner.review_pause_until = None
+    ramped_count = apply_resume_ramp(
+        session,
+        learner_id=learner_id,
+        daily_cap=resume_daily_cap,
+        now=pause_until,
+    )
+    return ramped_count
+
+
 def restore_pause_frozen_due_times(
     session: Session,
     *,
@@ -619,6 +647,7 @@ def freeze_due_items_for_pause(
                 "pause_until": pause_until.isoformat(),
             },
         )
+        _sync_review_schedules_for_queue_item(session, item)
     session.flush()
     return len(items)
 
@@ -726,8 +755,8 @@ def apply_resume_ramp(
                     "new_due_at": target_due_at.isoformat(),
                 },
             )
-            _sync_review_schedules_for_queue_item(session, item)
             changed += 1
+        _sync_review_schedules_for_queue_item(session, item)
     session.flush()
     return changed
 
@@ -741,18 +770,29 @@ def get_review_queue_overview(
     now: datetime | None = None,
     page_limit: int | None = None,
 ) -> ReviewQueueOverview:
-    """Return one scope's capped pending queue view without mutating queue state.
+    """Return one scope's capped pending queue view.
 
     Both ``backlog_total`` and the ``daily_cap`` slice are computed after the
     ownership-scope filter, so one scope's load never spends the other's cap.
     Completed reviews earlier in the learner's local day reduce the remaining
     allowance without changing ``daily_cap``.
+
+    When a stored pause window has ended, this call finalizes it and spreads
+    frozen items using ``resume_daily_cap`` before computing the visible queue.
     """
     if scope not in OWNERSHIP_SCOPES:
         raise ValueError(f"unknown ownership scope {scope!r}; expected one of {OWNERSHIP_SCOPES}")
     scheduler_settings = settings or SchedulerSettings()
     decision_now = now or utc_now()
     learner = session.get(Learner, learner_id)
+    maybe_finalize_expired_review_pause(
+        session,
+        learner_id=learner_id,
+        resume_daily_cap=scheduler_settings.resume_daily_cap,
+        now=decision_now,
+    )
+    if learner is not None:
+        session.refresh(learner)
     zone = _learner_zone(learner)
     day_start, day_end = _local_day_bounds_utc(zone=zone, instant=decision_now)
     completed_today = count_review_completions_for_scope_on_local_day(
