@@ -161,8 +161,9 @@ def test_apply_accepts_knowledge_node_with_database_defaults_omitted(
     assert node.provenance == "manual"
 
 
+@pytest.mark.parametrize("omit_node_status", [False, True], ids=["as_exported", "omitted_default"])
 def test_default_export_round_trip_preserves_entity_ids(
-    tmp_path: Path, db_session: Session
+    tmp_path: Path, db_session: Session, omit_node_status: bool
 ) -> None:
     from sqlalchemy import create_engine
 
@@ -170,6 +171,7 @@ def test_default_export_round_trip_preserves_entity_ids(
 
     user_id = "user-export-roundtrip"
     learner_id = "learner-export-roundtrip"
+    node_id = "node-export-roundtrip"
     db_session.add(
         User(
             id=user_id,
@@ -188,38 +190,44 @@ def test_default_export_round_trip_preserves_entity_ids(
             locale="en-US",
         )
     )
+    db_session.add(
+        KnowledgeNode(
+            id=node_id,
+            title="Roundtrip node",
+            knowledge_type="conceptual",
+            ownership_scope="personal",
+            status="published",
+        )
+    )
     db_session.commit()
 
+    exported_lines = [json.loads(line) for line in export_jsonl(db_session)]
+    records = {line["type"]: line["record"] for line in exported_lines}
+    assert {"email", "username", "display_name"}.isdisjoint(records["User"])
+    assert "display_name" not in records["Learner"]
+    if omit_node_status:
+        del records["KnowledgeNode"]["status"]
     bundle = tmp_path / "default-export.jsonl"
-    bundle.write_text("\n".join(export_jsonl(db_session)) + "\n", encoding="utf-8")
-    exported_lines = [json.loads(line) for line in bundle.read_text(encoding="utf-8").splitlines()]
-    user_record = next(
-        line
-        for line in exported_lines
-        if line["type"] == "User" and line["record"]["id"] == user_id
-    )
-    learner_record = next(
-        line
-        for line in exported_lines
-        if line["type"] == "Learner" and line["record"]["id"] == learner_id
-    )
-    assert "email" not in user_record["record"]
-    assert "display_name" not in learner_record["record"]
+    _write_jsonl(bundle, exported_lines)
 
     engine = create_engine("sqlite+pysqlite:///:memory:")
     try:
         Base.metadata.create_all(engine)
         with Session(engine) as destination:
             dry_summary = import_jsonl(destination, bundle, dry_run=True)
+            assert dry_summary.dry_run is True
+            assert dry_summary.counts == {"User": 1, "Learner": 1, "KnowledgeNode": 1}
             apply_summary = import_jsonl(destination, bundle, dry_run=False)
             destination.commit()
-            assert dry_summary.dry_run is True
             assert apply_summary.dry_run is False
-            assert dry_summary.counts == apply_summary.counts
-            assert dry_summary.counts["User"] >= 1
-            assert dry_summary.counts["Learner"] >= 1
+            assert apply_summary.counts == dry_summary.counts
             assert destination.get(User, user_id) is not None
-            assert destination.get(Learner, learner_id) is not None
+            learner = destination.get(Learner, learner_id)
+            assert learner is not None
+            assert learner.user_id == user_id
+            node = destination.get(KnowledgeNode, node_id)
+            assert node is not None
+            assert node.status == ("draft" if omit_node_status else "published")
     finally:
         engine.dispose()
 
