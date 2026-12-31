@@ -8,12 +8,15 @@ exercise the capped learner-visible queue after stale marking.
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
 
 from lms.auth.models import User, utc_now
+from lms.db.base import Base
+from lms.export_import import export_jsonl, import_jsonl
 from lms.learners.models import Learner
 from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
 from lms.scheduling.service import (
@@ -73,6 +76,98 @@ def test_daily_cap_limits_returned_queue_items(db_session: Session) -> None:
     assert overview.items[0].due_at <= overview.items[1].due_at
     assert "informational" in overview.backlog_note
     assert "obligation score" in overview.backlog_note
+
+
+def test_active_pause_hides_actionable_queue_and_freezes_new_items(db_session: Session) -> None:
+    """During pause the capped overview is empty and work added mid-window is frozen."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    db_session.add(User(id="user-pause-queue", username="pause-queue", display_name="Pause"))
+    db_session.add(
+        Learner(id="learner-pause-queue", user_id="user-pause-queue", display_name="Pause learner")
+    )
+    db_session.commit()
+    seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-queue",
+        knowledge_node_id="node-before",
+        now=fixed_now - timedelta(days=2),
+    )
+    start_learner_review_pause(
+        db_session,
+        learner_id="learner-pause-queue",
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    added_during_pause = seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-queue",
+        knowledge_node_id="node-during",
+        now=fixed_now + timedelta(hours=2),
+    )
+    db_session.commit()
+
+    assert _aware_due_at(added_during_pause.due_at) == pause_until
+    overview = _personal_overview(
+        db_session,
+        learner_id="learner-pause-queue",
+        now=fixed_now + timedelta(days=1),
+    )
+    assert overview.items == []
+    assert overview.backlog_total == 2
+    assert "review pause is active" in overview.backlog_note
+
+
+def test_pause_queue_survives_export_import_round_trip(tmp_path: Path, db_session: Session) -> None:
+    """Reloaded imports with an active pause keep the review queue non-actionable."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    user = User(id="user-pause-export", username="pause-export", display_name="Export")
+    learner = Learner(id="learner-pause-export", user_id=user.id, display_name="Export learner")
+    db_session.add_all([user, learner])
+    seed_new_learning_item(
+        db_session,
+        learner_id=learner.id,
+        knowledge_node_id="node-export-a",
+        now=fixed_now - timedelta(days=1),
+    )
+    start_learner_review_pause(
+        db_session,
+        learner_id=learner.id,
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    seed_new_learning_item(
+        db_session,
+        learner_id=learner.id,
+        knowledge_node_id="node-export-b",
+        now=fixed_now + timedelta(hours=1),
+    )
+    add_knowledge_nodes(db_session, "node-export-a", "node-export-b")
+    db_session.commit()
+
+    export_path = tmp_path / "pause-queue.jsonl"
+    export_path.write_text(
+        "\n".join(line for line in export_jsonl(db_session, include_pii="all", confirm_all=True))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with session_factory() as imported_session:
+        import_jsonl(imported_session, export_path, dry_run=False)
+        imported_session.commit()
+        overview = get_review_queue_overview(
+            imported_session,
+            learner_id=learner.id,
+            scope="personal",
+            now=fixed_now + timedelta(days=2),
+        )
+    assert overview.items == []
+    assert overview.backlog_total == 2
+    assert "review pause is active" in overview.backlog_note
 
 
 def test_pause_freezes_due_times_and_resume_ramps_items(db_session: Session) -> None:

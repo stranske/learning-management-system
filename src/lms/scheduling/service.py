@@ -171,12 +171,13 @@ def apply_remediation_triggers(
             source_attempt_id=attempt.id,
             source_evidence_record_id=evidence_record.id,
         )
+        _maybe_freeze_queue_item_for_active_pause(session, item, now=decision_now)
         schedule = create_review_schedule(
             session,
             learner_id=attempt.learner_id,
             knowledge_node_id=evidence_record.knowledge_node_id,
             reason_code="remediation",
-            due_at=decision_now,
+            due_at=item.due_at,
             policy_version=SCHEDULER_POLICY_VERSION,
             review_policy_id=policy.id,
             review_queue_item_id=item.id,
@@ -406,6 +407,88 @@ def _sync_review_schedules_for_queue_item(session: Session, item: ReviewQueueIte
             schedule.due_at = target_due_at
             changed += 1
     return changed
+
+
+def _active_review_pause_window(
+    learner: Learner | None,
+    decision_now: datetime,
+) -> tuple[datetime, datetime] | None:
+    """Return ``(pause_started, pause_until)`` when a vacation window is in effect."""
+    if learner is None:
+        return None
+    if learner.review_pause_started_at is None or learner.review_pause_until is None:
+        return None
+    pause_until = _normalize_due_at(learner.review_pause_until)
+    if decision_now >= pause_until:
+        return None
+    pause_started = _normalize_due_at(learner.review_pause_started_at)
+    return pause_started, pause_until
+
+
+def _maybe_freeze_queue_item_for_active_pause(
+    session: Session,
+    item: ReviewQueueItem,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Freeze one new queue item when its learner is in an active review pause."""
+    decision_now = now or utc_now()
+    learner = session.get(Learner, item.learner_id)
+    window = _active_review_pause_window(learner, decision_now)
+    if window is None:
+        return False
+    _, pause_until = window
+    if item.reason_code == "stale":
+        return False
+    if _normalize_due_at(item.due_at) > pause_until:
+        return False
+    if _normalize_due_at(item.due_at) == pause_until and _latest_decision_event(
+        item, "pause-freeze"
+    ):
+        return False
+    original_due_at = item.due_at
+    item.due_at = pause_until
+    item.priority = min(item.priority, 0.6)
+    _append_decision_event(
+        item,
+        {
+            "rule": "pause-freeze",
+            "at": decision_now.isoformat(),
+            "original_due_at": original_due_at.isoformat(),
+            "pause_until": pause_until.isoformat(),
+        },
+    )
+    _sync_review_schedules_for_queue_item(session, item)
+    session.flush()
+    return True
+
+
+def reconcile_active_review_pauses_after_import(
+    session: Session,
+    *,
+    now: datetime | None = None,
+) -> int:
+    """Reconcile queue freeze state for learners with an active pause after import."""
+    decision_now = now or utc_now()
+    frozen_total = 0
+    learners = session.scalars(
+        select(Learner).where(
+            Learner.review_pause_started_at.is_not(None),
+            Learner.review_pause_until.is_not(None),
+        )
+    )
+    for learner in learners:
+        window = _active_review_pause_window(learner, decision_now)
+        if window is None:
+            continue
+        _, pause_until = window
+        frozen_total += freeze_due_items_for_pause(
+            session,
+            learner_id=learner.id,
+            pause_until=pause_until,
+            now=decision_now,
+        )
+    return frozen_total
 
 
 def start_learner_review_pause(
@@ -662,7 +745,11 @@ def get_review_queue_overview(
     backlog_total = int(
         session.scalar(select(func.count()).select_from(pending.order_by(None).subquery())) or 0
     )
+    pause_window = _active_review_pause_window(learner, decision_now)
     due_pending = pending.where(ReviewQueueItem.due_at <= decision_now)
+    if pause_window is not None:
+        _, pause_until = pause_window
+        due_pending = due_pending.where(ReviewQueueItem.due_at >= pause_until)
     offer_limit = remaining_allowance
     if page_limit is not None:
         offer_limit = min(offer_limit, page_limit)
@@ -679,6 +766,8 @@ def get_review_queue_overview(
         allowance_note = f"showing up to {remaining_allowance} more today. "
     else:
         allowance_note = f"showing up to {scheduler_settings.daily_cap} today. "
+    if pause_window is not None:
+        allowance_note = "review pause is active; due work resumes after the vacation window ends. "
     backlog_note = (
         f"{backlog_total} pending item(s); {allowance_note}"
         "The total is informational, not an obligation score."
@@ -1193,6 +1282,7 @@ def schedule_from_attempt(
         source_evidence_record_id=evidence_record.id,
         decision_log=decision_log,
     )
+    _maybe_freeze_queue_item_for_active_pause(session, item, now=decision_now)
     _record_schedule_and_decision(
         session,
         item=item,
@@ -1254,6 +1344,7 @@ def seed_new_learning_item(
         priority=priority,
         decision_log=decision_log,
     )
+    _maybe_freeze_queue_item_for_active_pause(session, item, now=decision_now)
     _record_schedule_and_decision(
         session,
         item=item,

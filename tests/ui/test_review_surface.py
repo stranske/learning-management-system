@@ -2,19 +2,72 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import Session, sessionmaker
 from tests.knowledge_nodes import add_knowledge_nodes
 
-from lms.auth.models import utc_now
+from lms.auth.models import User, utc_now
 from lms.learners.models import Learner
 from lms.scheduling.models import ReviewQueueItem
 from lms.scheduling.repository import complete_review_queue_item
-from lms.scheduling.service import DEFAULT_DAILY_CAP
+from lms.scheduling.service import (
+    DEFAULT_DAILY_CAP,
+    seed_new_learning_item,
+    start_learner_review_pause,
+)
 from lms.ui.attempts import _next_review_block
+
+
+def test_review_surface_shows_no_due_items_during_active_pause(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After pause and a fresh page load, the Review queue offers no completeable items."""
+    client, session_factory = api_client
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    with session_factory() as session:
+        session.add(User(id="user-pause-ui", username="pause-ui", display_name="Pause UI"))
+        session.add(
+            Learner(id="learner-pause-ui", user_id="user-pause-ui", display_name="Pause UI learner")
+        )
+        session.commit()
+        seed_new_learning_item(
+            session,
+            learner_id="learner-pause-ui",
+            knowledge_node_id="node-pause-ui",
+            now=fixed_now - timedelta(days=1),
+        )
+        start_learner_review_pause(
+            session,
+            learner_id="learner-pause-ui",
+            pause_until=pause_until,
+            now=fixed_now,
+        )
+        seed_new_learning_item(
+            session,
+            learner_id="learner-pause-ui",
+            knowledge_node_id="node-pause-ui-new",
+            now=fixed_now + timedelta(hours=3),
+        )
+        add_knowledge_nodes(session, "node-pause-ui", "node-pause-ui-new")
+        session.commit()
+
+    monkeypatch.setattr("lms.auth.models.utc_now", lambda: fixed_now + timedelta(days=1))
+    monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: fixed_now + timedelta(days=1))
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: fixed_now + timedelta(days=1))
+
+    response = client.get("/app/learner/reviews?learner_id=learner-pause-ui&daily_cap=10")
+    assert response.status_code == 200
+    html = response.text
+    assert "Returned: <strong>0</strong>" in html
+    assert "review pause is active" in html
+    primary_queue = html.split('<h2 id="queue-heading">', 1)[1].split("</ul>", 1)[0]
+    assert "queue-item empty" in primary_queue
+    assert 'class="complete-review"' not in primary_queue
 
 
 def test_review_queue_displays_reason_codes(

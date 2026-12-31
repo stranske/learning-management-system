@@ -74,6 +74,7 @@ from lms.scheduling.models import (
     ReviewSchedule,
     SchedulerDecision,
 )
+from lms.scheduling.service import reconcile_active_review_pauses_after_import
 from lms.sources.models import SourceReference
 
 SCHEMA_VERSION = 1
@@ -553,6 +554,8 @@ def import_jsonl(
             # Serialize imports with normal INSERTs before allocating explicit IDs.
             session.execute(text("LOCK TABLE audit_events IN SHARE ROW EXCLUSIVE MODE"))
         _apply_entries(session, entries)
+        session.flush()
+        reconcile_active_review_pauses_after_import(session)
         session.flush()
         if reseed_audit:
             # Explicit PostgreSQL IDs do not advance SERIAL. Never rewind a sequence
