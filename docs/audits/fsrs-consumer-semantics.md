@@ -168,9 +168,15 @@ Non-finite repair follow-up (2026-12-30, issue #968):
 Again=1, `signal=fail`, and consistent evidence, card, queue, schedule and
 decision after commit and reload. The adapter guard uses rule id
 `non-finite-score`, distinct from the terminal `insufficient-signal` fallback.
-Deliberate break: reverting only `_fsrs_to_signal`'s insufficient-signal
-exception without restoring the shared rule id makes this test fail with
-`observed == [3]`. Public API reachability remains unknown.
+Deliberate break: on the non-finite `_has_non_finite_score` rule in
+`FSRS_RULES`, restore pre-repair `rule_id="insufficient-signal"` (the value
+used before issue #968) while leaving `_fsrs_to_signal`'s
+insufficient-signal deferral unchanged. The adapter still returns Again=1, but
+`_fsrs_to_signal` returns `None` and the internal classifier supplies
+`success`, so `test_non_finite_evidence_reaches_engine_as_again` fails with
+`observed == [3]`. Editing only `_fsrs_to_signal` without restoring that shared
+rule id does not reproduce this failure because `non-finite-score` already
+maps to `fail`. Public API reachability remains unknown.
 
 The [current receipt](evidence/fsrs-consumer-762/lms782-nonfinite-validation.txt)
 records **139 passed** for the adapter/card/engine scope with `--no-cov` and
