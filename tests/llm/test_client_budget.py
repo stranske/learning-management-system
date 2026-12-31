@@ -683,7 +683,6 @@ def _persisted_fake_client(
 def test_persisted_usage_reports_prior_day_after_restart(
     db_session: object,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Settlement receipts survive restart; log and CLI readout match persisted rows."""
     from sqlalchemy import func, select
@@ -693,23 +692,30 @@ def test_persisted_usage_reports_prior_day_after_restart(
     monkeypatch.setattr(
         usage_accounting_module, "persist_settlement_receipt", persist_settlement_receipt
     )
-    caplog.set_level(logging.INFO, logger="lms.llm.usage")
+    usage_logger = logging.getLogger("lms.llm.usage")
+    captured: list[str] = []
+
+    class _UsageLogCollector(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    collector = _UsageLogCollector()
+    usage_logger.addHandler(collector)
+    usage_logger.setLevel(logging.INFO)
     day_one = datetime(2026, 9, 20, 15, 30, tzinfo=UTC)
     now = [day_one]
     client = _persisted_fake_client(now=now)
 
-    client.complete(mode="study-coach", prompt="day-one coach", trace_class="formative")
-    client.complete(mode="practice", prompt="day-one practice", trace_class="formative")
+    try:
+        client.complete(mode="study-coach", prompt="day-one coach", trace_class="formative")
+        client.complete(mode="practice", prompt="day-one practice", trace_class="formative")
 
-    now[0] = day_one + timedelta(days=1)
-    with caplog.at_level(logging.INFO, logger="lms.llm.usage"):
+        now[0] = day_one + timedelta(days=1)
         assert client.budget.spent_micro_usd() == 0
+    finally:
+        usage_logger.removeHandler(collector)
 
-    logged = [
-        record.message
-        for record in caplog.records
-        if record.name == "lms.llm.usage" and record.message.startswith("llm-daily-usage")
-    ]
+    logged = [message for message in captured if message.startswith("llm-daily-usage")]
     reported_day = date(2026, 9, 20)
     by_mode = summarize_receipts_for_day(db_session, reported_day)
     expected = format_daily_summary_lines(reported_day, by_mode)
