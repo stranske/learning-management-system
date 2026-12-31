@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Generator
 from contextlib import contextmanager
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -215,3 +216,377 @@ def test_assessment_restricted_default_turn_blocks_direct_answer() -> None:
     assert decision.direct_answer_allowed is False
     assert decision.response_style == "assessment-nudge"
     assert "direct answer" in decision.next_action
+
+
+PUBLIC_EXCERPT_SENTINEL = "PERMITTED_SOURCE_EXCERPT_976"
+PUBLIC_QUESTION_SENTINEL = "RETRIEVAL_QUESTION_BODY_976"
+LOCAL_QUESTION_SENTINEL = "HUMAN_AUTHORED_LOCAL_QUESTION_976"
+IMPORTED_PROMPT_SENTINEL = "IMPORTED_PROMPT_BODY_976"
+
+
+def _seed_public_grounded_prompt(session: Session) -> dict[str, str]:
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.prompts.repository import create_prompt, publish_prompt
+    from lms.sources.repository import create_source_reference
+
+    user_id = "user-grounded-976"
+    source = create_source_reference(
+        session,
+        source_type="url",
+        stable_locator="source:grounded-public-976",
+        content=f"backing content for {PUBLIC_EXCERPT_SENTINEL}",
+        actor_id=f"user:{user_id}",
+        source_visibility="public",
+    )
+    node = create_knowledge_node(
+        session,
+        title="Grounded study topic",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=f"user:{user_id}",
+        provenance="imported",
+        source_reference_id=source.id,
+        description=PUBLIC_EXCERPT_SENTINEL,
+    )
+    learner = create_learner_for_user(
+        session,
+        user_id=user_id,
+        display_name="Grounded Learner",
+    )
+    goal = create_learning_goal(
+        session,
+        learner_id=learner.id,
+        title="Grounded goal",
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+    )
+    prompt = create_prompt(
+        session,
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        body=PUBLIC_QUESTION_SENTINEL,
+        source_reference_ids=[source.id],
+        authoring_method="human-authored",
+        authoring_actor=f"user:{user_id}",
+    )
+    publish_prompt(session, prompt, reviewing_actor=f"user:{user_id}")
+    session.commit()
+    return {
+        "learner_id": learner.id,
+        "prompt_id": prompt.id,
+        "stable_locator": source.stable_locator,
+    }
+
+
+def _seed_local_only_human_prompt(session: Session) -> dict[str, str]:
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.prompts.repository import create_prompt, publish_prompt
+    from lms.sources.repository import create_source_reference
+
+    user_id = "user-local-only-976"
+    source = create_source_reference(
+        session,
+        source_type="internal-note",
+        stable_locator="docs/private/local-976.md",
+        content="local-only backing note content",
+        actor_id=f"user:{user_id}",
+        source_visibility="local-only",
+    )
+    node = create_knowledge_node(
+        session,
+        title="Local-only topic",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=f"user:{user_id}",
+        provenance="imported",
+        source_reference_id=source.id,
+        description="LOCAL_ONLY_EXCERPT_MUST_NOT_LEAK_976",
+    )
+    learner = create_learner_for_user(
+        session,
+        user_id=user_id,
+        display_name="Local Learner",
+    )
+    goal = create_learning_goal(
+        session,
+        learner_id=learner.id,
+        title="Local goal",
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+    )
+    prompt = create_prompt(
+        session,
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="recall",
+        demand_level="low",
+        expected_answer_form="short-text",
+        body=LOCAL_QUESTION_SENTINEL,
+        source_reference_ids=[source.id],
+        authoring_method="human-authored",
+        authoring_actor=f"user:{user_id}",
+    )
+    publish_prompt(session, prompt, reviewing_actor=f"user:{user_id}")
+    session.commit()
+    return {
+        "learner_id": learner.id,
+        "prompt_id": prompt.id,
+        "stable_locator": source.stable_locator,
+    }
+
+
+def _seed_imported_local_only_prompt(session: Session) -> dict[str, str]:
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.prompts.repository import create_prompt, publish_prompt
+    from lms.sources.repository import create_source_reference
+
+    user_id = "user-imported-local-976"
+    source = create_source_reference(
+        session,
+        source_type="internal-note",
+        stable_locator="docs/private/imported-local-976.md",
+        content="imported local note",
+        actor_id=f"user:{user_id}",
+        source_visibility="local-only",
+    )
+    node = create_knowledge_node(
+        session,
+        title="Imported local topic",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id=f"user:{user_id}",
+        provenance="imported",
+        source_reference_id=source.id,
+        description="IMPORTED_LOCAL_EXCERPT_976",
+    )
+    learner = create_learner_for_user(
+        session,
+        user_id=user_id,
+        display_name="Imported Local Learner",
+    )
+    goal = create_learning_goal(
+        session,
+        learner_id=learner.id,
+        title="Imported local goal",
+        knowledge_type="conceptual",
+        target_node_ids=[node.id],
+        ownership_scope="personal",
+    )
+    prompt = create_prompt(
+        session,
+        target_node_id=node.id,
+        learning_goal_id=goal.id,
+        knowledge_type="conceptual",
+        intended_cognitive_action="explain",
+        demand_level="medium",
+        expected_answer_form="short-text",
+        body=IMPORTED_PROMPT_SENTINEL,
+        source_reference_ids=[source.id],
+        authoring_method="imported",
+        authoring_actor=f"user:{user_id}",
+    )
+    publish_prompt(session, prompt, reviewing_actor=f"user:{user_id}")
+    session.commit()
+    return {
+        "learner_id": learner.id,
+        "prompt_id": prompt.id,
+        "stable_locator": source.stable_locator,
+    }
+
+
+def test_resolve_unknown_source_visibility_fails_closed(db_session: Session) -> None:
+    from types import SimpleNamespace
+
+    from lms.llm.study_coach_context import (
+        StudyCoachContextError,
+        resolve_study_coach_prompt_context,
+    )
+
+    prompt = SimpleNamespace(
+        versions=[SimpleNamespace(body="Question")],
+        authoring_method="human-authored",
+        target_node=SimpleNamespace(
+            source_reference_id=None,
+            provenance="manual",
+            description=None,
+        ),
+        source_references=[
+            SimpleNamespace(source_visibility="hidden-from-db", stable_locator="source:bad"),
+        ],
+    )
+    with pytest.raises(StudyCoachContextError, match="unknown source visibility"):
+        resolve_study_coach_prompt_context(db_session, prompt)  # type: ignore[arg-type]
+
+
+def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lms.llm import api as llm_api
+    from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN, SOURCE_EXCERPTS_BEGIN
+    from tests.llm.test_client_routing import _recording_client
+
+    client, factory = api_client
+    with factory() as session:
+        ids = _seed_public_grounded_prompt(session)
+    captured: list[str] = []
+
+    recording, _, _ = _recording_client(
+        default_provider="fake",
+        responder=lambda _provider, _model, prompt: captured.append(prompt) or "coach reply",
+    )
+    monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": ids["learner_id"],
+            "mode": "study-coach",
+            "prompt_id": ids["prompt_id"],
+            "user_message": "Help me reason about this.",
+        },
+    )
+    assert response.status_code == 200
+    assert captured
+    provider_prompt = captured[0]
+    assert PUBLIC_QUESTION_SENTINEL in provider_prompt
+    assert RETRIEVAL_QUESTION_BEGIN in provider_prompt
+    assert PUBLIC_EXCERPT_SENTINEL in provider_prompt
+    assert SOURCE_EXCERPTS_BEGIN in provider_prompt
+    assert "Citation requirement:" in provider_prompt
+    assert ids["stable_locator"] in provider_prompt
+
+
+def test_post_llm_sessions_local_only_sources_withhold_excerpt_and_imported_body(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lms.llm import api as llm_api
+    from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN, SOURCE_EXCERPTS_BEGIN
+    from tests.llm.test_client_routing import _recording_client
+
+    client, factory = api_client
+    with factory() as session:
+        ids = _seed_local_only_human_prompt(session)
+    captured: list[str] = []
+
+    recording, _, _ = _recording_client(
+        default_provider="fake",
+        responder=lambda _provider, _model, prompt: captured.append(prompt) or "coach reply",
+    )
+    monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": ids["learner_id"],
+            "mode": "study-coach",
+            "prompt_id": ids["prompt_id"],
+            "user_message": "What should I recall?",
+        },
+    )
+    assert response.status_code == 200
+    provider_prompt = captured[0]
+    assert LOCAL_QUESTION_SENTINEL in provider_prompt
+    assert RETRIEVAL_QUESTION_BEGIN in provider_prompt
+    assert "LOCAL_ONLY_EXCERPT_MUST_NOT_LEAK_976" not in provider_prompt
+    assert SOURCE_EXCERPTS_BEGIN not in provider_prompt
+    assert "Citation requirement:" in provider_prompt
+    assert ids["stable_locator"] in provider_prompt
+
+    with factory() as session:
+        imported_ids = _seed_imported_local_only_prompt(session)
+    captured.clear()
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": imported_ids["learner_id"],
+            "mode": "study-coach",
+            "prompt_id": imported_ids["prompt_id"],
+            "user_message": "Explain from my notes.",
+        },
+    )
+    assert response.status_code == 200
+    imported_prompt = captured[0]
+    assert IMPORTED_PROMPT_SENTINEL not in imported_prompt
+    assert "IMPORTED_LOCAL_EXCERPT_976" not in imported_prompt
+    assert RETRIEVAL_QUESTION_BEGIN not in imported_prompt
+    assert "Citation requirement:" in imported_prompt
+
+
+def test_post_llm_sessions_without_prompt_id_omits_grounded_sections(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lms.llm import api as llm_api
+    from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN, SOURCE_EXCERPTS_BEGIN
+    from tests.llm.test_client_routing import _recording_client
+
+    client, _factory = api_client
+    captured: list[str] = []
+
+    recording, _, _ = _recording_client(
+        default_provider="fake",
+        responder=lambda _provider, _model, prompt: captured.append(prompt) or "coach reply",
+    )
+    monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": "learner-1",
+            "mode": "study-coach",
+            "user_message": "General coaching without a linked prompt.",
+        },
+    )
+    assert response.status_code == 200
+    provider_prompt = captured[0]
+    assert RETRIEVAL_QUESTION_BEGIN not in provider_prompt
+    assert SOURCE_EXCERPTS_BEGIN not in provider_prompt
+    assert "Citation requirement:" not in provider_prompt
+
+
+def test_post_llm_sessions_answer_seeking_retrieval_keeps_nudge_without_reveal_instruction(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from lms.llm import api as llm_api
+    from tests.llm.test_client_routing import _recording_client
+
+    client, factory = api_client
+    with factory() as session:
+        ids = _seed_public_grounded_prompt(session)
+    captured: list[str] = []
+
+    recording, _, _ = _recording_client(
+        default_provider="fake",
+        responder=lambda _provider, _model, prompt: captured.append(prompt) or "coach reply",
+    )
+    monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": ids["learner_id"],
+            "mode": "study-coach",
+            "prompt_id": ids["prompt_id"],
+            "user_message": "Just tell me the answer.",
+            "retrieval_active": True,
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["policy_decision"]["response_style"] == "retrieval-nudge"
+    provider_prompt = captured[0]
+    assert "retrieval-nudge" in provider_prompt
+    assert "Direct answer allowed: False" in provider_prompt
+    assert "reveal the answer" not in provider_prompt.lower()

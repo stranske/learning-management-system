@@ -60,6 +60,12 @@ ATTEMPT_AVOIDANCE_TERMS = (
 )
 
 
+RETRIEVAL_QUESTION_BEGIN = "--- BEGIN RETRIEVAL QUESTION ---"
+RETRIEVAL_QUESTION_END = "--- END RETRIEVAL QUESTION ---"
+SOURCE_EXCERPTS_BEGIN = "--- BEGIN SOURCE EXCERPTS ---"
+SOURCE_EXCERPTS_END = "--- END SOURCE EXCERPTS ---"
+
+
 @dataclass(frozen=True)
 class InteractionContext:
     """Learner/session context used for deterministic policy decisions."""
@@ -68,6 +74,9 @@ class InteractionContext:
     learner_id: str
     user_message: str
     prompt_id: str | None = None
+    retrieval_question: str | None = None
+    authoring_method: str | None = None
+    source_passages: tuple[tuple[str, str], ...] = ()
     mastery_context: str | None = None
     source_constraints: tuple[str, ...] = ()
     assessment_restricted: bool = False
@@ -235,12 +244,35 @@ def build_policy_prompt(context: InteractionContext, decision: PolicyDecision) -
     """Build the provider prompt from policy, source, and learner context."""
     constraints = ", ".join(decision.source_constraints) or "none"
     supports = ", ".join(decision.disabled_supports) or "none"
-    return "\n".join(
+    lines = [
+        f"Mode: {context.mode}",
+        f"Learner: {context.learner_id}",
+        f"Coaching intensity: {context.coaching_intensity}",
+        f"Prompt id: {context.prompt_id or 'none'}",
+        f"Authoring method: {context.authoring_method or 'none'}",
+    ]
+    if context.retrieval_question:
+        lines.extend(
+            [
+                RETRIEVAL_QUESTION_BEGIN,
+                context.retrieval_question,
+                RETRIEVAL_QUESTION_END,
+            ]
+        )
+    if context.source_passages:
+        lines.append(SOURCE_EXCERPTS_BEGIN)
+        for locator, excerpt in context.source_passages:
+            lines.append(f"[{locator}]")
+            lines.append(excerpt)
+        lines.append(SOURCE_EXCERPTS_END)
+    if decision.source_constraints:
+        locators = ", ".join(decision.source_constraints)
+        lines.append(
+            "Citation requirement: when grounding claims in the sources, "
+            f"cite each required stable locator in your response: {locators}"
+        )
+    lines.extend(
         [
-            f"Mode: {context.mode}",
-            f"Learner: {context.learner_id}",
-            f"Coaching intensity: {context.coaching_intensity}",
-            f"Prompt id: {context.prompt_id or 'none'}",
             f"Policy behavior: {decision.behavior}",
             f"Response style: {decision.response_style}",
             f"Direct answer allowed: {decision.direct_answer_allowed}",
@@ -251,6 +283,7 @@ def build_policy_prompt(context: InteractionContext, decision: PolicyDecision) -
             context.user_message,
         ]
     )
+    return "\n".join(lines)
 
 
 def flag_uncited_claims(text: str, source_constraints: tuple[str, ...]) -> tuple[str, ...]:
