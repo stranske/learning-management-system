@@ -328,12 +328,13 @@ def test_titleless_knowledge_node_is_rejected_on_apply(db_session: Session, tmp_
     assert db_session.get(KnowledgeNode, node_id) is None
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "apply"])
 @pytest.mark.parametrize(
     "title_value",
     [pytest.param(None, id="null"), pytest.param(_TITLE_ABSENT, id="absent")],
 )
 def test_required_field_rejects_absent_and_explicit_null(
-    db_session: Session, tmp_path: Path, title_value: object
+    db_session: Session, tmp_path: Path, title_value: object, dry_run: bool
 ):
     """Explicit JSON null must fail the same way as omitting the column."""
     node_id = "node-null-title"
@@ -350,7 +351,9 @@ def test_required_field_rejects_absent_and_explicit_null(
         ExportImportError,
         match=f"KnowledgeNode:{node_id} missing required field title",
     ):
-        import_jsonl(db_session, _write(tmp_path, line), dry_run=True)
+        import_jsonl(db_session, _write(tmp_path, line), dry_run=dry_run)
+
+    assert db_session.get(KnowledgeNode, node_id) is None
 
 
 def test_dry_run_rejects_wrong_source_scope_on_edge(db_session: Session, tmp_path: Path) -> None:
