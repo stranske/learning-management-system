@@ -227,11 +227,15 @@ def test_assessment_restricted_default_turn_blocks_direct_answer() -> None:
 PUBLIC_EXCERPT_SENTINEL = "PERMITTED_SOURCE_EXCERPT_976"
 PUBLIC_QUESTION_SENTINEL = "RETRIEVAL_QUESTION_BODY_976"
 LOCAL_QUESTION_SENTINEL = "HUMAN_AUTHORED_LOCAL_QUESTION_976"
-IMPORTED_PROMPT_SENTINEL = "IMPORTED_PROMPT_BODY_976"
+SOURCE_DERIVED_QUESTION_SENTINEL = "SOURCE_DERIVED_PROMPT_BODY_976"
+SOURCE_DERIVED_LOCAL_EXCERPT_SENTINEL = "SOURCE_DERIVED_LOCAL_EXCERPT_976"
 
 
 def _seed_public_grounded_prompt(
-    session: Session, *, node_provenance: str = "imported"
+    session: Session,
+    *,
+    node_provenance: str = "imported",
+    authoring_method: str = "human-authored",
 ) -> dict[str, str]:
     from lms.graphs.repository import create_knowledge_node
     from lms.learners.repository import create_learner_for_user, create_learning_goal
@@ -281,7 +285,7 @@ def _seed_public_grounded_prompt(
         expected_answer_form="short-text",
         body=PUBLIC_QUESTION_SENTINEL,
         source_reference_ids=[source.id],
-        authoring_method="human-authored",
+        authoring_method=authoring_method,
         authoring_actor=f"user:{user_id}",
     )
     publish_prompt(session, prompt, reviewing_actor=f"user:{user_id}")
@@ -354,41 +358,43 @@ def _seed_local_only_human_prompt(session: Session) -> dict[str, str]:
     }
 
 
-def _seed_imported_local_only_prompt(session: Session) -> dict[str, str]:
+def _seed_source_derived_local_only_prompt(
+    session: Session, *, authoring_method: str
+) -> dict[str, str]:
     from lms.graphs.repository import create_knowledge_node
     from lms.learners.repository import create_learner_for_user, create_learning_goal
     from lms.prompts.repository import create_prompt, publish_prompt
     from lms.sources.repository import create_source_reference
 
-    user_id = "user-imported-local-976"
+    user_id = "user-source-derived-local-976"
     source = create_source_reference(
         session,
         source_type="internal-note",
-        stable_locator="docs/private/imported-local-976.md",
-        content="imported local note",
+        stable_locator="docs/private/source-derived-local-976.md",
+        content="source-derived local note",
         actor_id=f"user:{user_id}",
         source_visibility="local-only",
     )
     node = create_knowledge_node(
         session,
-        title="Imported local topic",
+        title="Source-derived local topic",
         knowledge_type="conceptual",
         scope="personal",
         status="published",
         actor_id=f"user:{user_id}",
         provenance="imported",
         source_reference_id=source.id,
-        description="IMPORTED_LOCAL_EXCERPT_976",
+        description=SOURCE_DERIVED_LOCAL_EXCERPT_SENTINEL,
     )
     learner = create_learner_for_user(
         session,
         user_id=user_id,
-        display_name="Imported Local Learner",
+        display_name="Source-derived Local Learner",
     )
     goal = create_learning_goal(
         session,
         learner_id=learner.id,
-        title="Imported local goal",
+        title="Source-derived local goal",
         knowledge_type="conceptual",
         target_node_ids=[node.id],
         ownership_scope="personal",
@@ -401,9 +407,9 @@ def _seed_imported_local_only_prompt(session: Session) -> dict[str, str]:
         intended_cognitive_action="explain",
         demand_level="medium",
         expected_answer_form="short-text",
-        body=IMPORTED_PROMPT_SENTINEL,
+        body=SOURCE_DERIVED_QUESTION_SENTINEL,
         source_reference_ids=[source.id],
-        authoring_method="imported",
+        authoring_method=authoring_method,
         authoring_actor=f"user:{user_id}",
     )
     publish_prompt(session, prompt, reviewing_actor=f"user:{user_id}")
@@ -474,11 +480,18 @@ def test_resolve_unknown_source_visibility_fails_closed(db_session: Session) -> 
 
 
 @pytest.mark.parametrize(
-    ("node_provenance", "includes_excerpt"), [("imported", True), ("llm-proposed", False)]
+    ("authoring_method", "node_provenance", "includes_excerpt"),
+    [
+        ("human-authored", "imported", True),
+        ("human-authored", "llm-proposed", False),
+        ("imported", "imported", True),
+        ("llm-generated", "imported", True),
+    ],
 )
 def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     api_client: tuple[TestClient, sessionmaker[Session]],
     monkeypatch: pytest.MonkeyPatch,
+    authoring_method: str,
     node_provenance: str,
     includes_excerpt: bool,
 ) -> None:
@@ -488,7 +501,9 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
 
     client, factory = api_client
     with factory() as session:
-        ids = _seed_public_grounded_prompt(session, node_provenance=node_provenance)
+        ids = _seed_public_grounded_prompt(
+            session, node_provenance=node_provenance, authoring_method=authoring_method
+        )
     captured: list[str] = []
 
     recording, _, _ = _recording_client(
@@ -566,9 +581,11 @@ def test_post_llm_sessions_unknown_authoring_withholds_question_but_keeps_public
     assert ids["stable_locator"] in provider_prompt
 
 
-def test_post_llm_sessions_local_only_sources_withhold_excerpt_and_imported_body(
+@pytest.mark.parametrize("authoring_method", ["imported", "llm-generated"])
+def test_post_llm_sessions_local_only_sources_withhold_excerpt_and_source_derived_body(
     api_client: tuple[TestClient, sessionmaker[Session]],
     monkeypatch: pytest.MonkeyPatch,
+    authoring_method: str,
 ) -> None:
     from lms.llm import api as llm_api
     from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN, SOURCE_EXCERPTS_BEGIN
@@ -606,23 +623,29 @@ def test_post_llm_sessions_local_only_sources_withhold_excerpt_and_imported_body
     assert "Avoid attributing claims to sources whose excerpts are unavailable." in provider_prompt
 
     with factory() as session:
-        imported_ids = _seed_imported_local_only_prompt(session)
+        derived_ids = _seed_source_derived_local_only_prompt(
+            session, authoring_method=authoring_method
+        )
     captured.clear()
     response = client.post(
         "/llm/sessions",
         json={
-            "learner_id": imported_ids["learner_id"],
+            "learner_id": derived_ids["learner_id"],
             "mode": "study-coach",
-            "prompt_id": imported_ids["prompt_id"],
+            "prompt_id": derived_ids["prompt_id"],
             "user_message": "Explain from my notes.",
         },
     )
     assert response.status_code == 200
-    imported_prompt = captured[0]
-    assert IMPORTED_PROMPT_SENTINEL not in imported_prompt
-    assert "IMPORTED_LOCAL_EXCERPT_976" not in imported_prompt
-    assert RETRIEVAL_QUESTION_BEGIN not in imported_prompt
-    assert "Citation requirement:" in imported_prompt
+    derived_prompt = captured[0]
+    assert SOURCE_DERIVED_QUESTION_SENTINEL not in derived_prompt
+    assert SOURCE_DERIVED_LOCAL_EXCERPT_SENTINEL not in derived_prompt
+    assert RETRIEVAL_QUESTION_BEGIN not in derived_prompt
+    assert SOURCE_EXCERPTS_BEGIN not in derived_prompt
+    assert (
+        f"Citation requirement: Cite each required stable locator in your response: "
+        f"{derived_ids['stable_locator']}" in derived_prompt
+    )
 
 
 def test_post_llm_sessions_without_prompt_id_omits_grounded_sections(
