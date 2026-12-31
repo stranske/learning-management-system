@@ -407,6 +407,40 @@ def _seed_imported_local_only_prompt(session: Session) -> dict[str, str]:
     }
 
 
+def test_post_llm_sessions_unknown_source_visibility_rejected_before_provider(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unknown visibility values must 422 before any LLM adapter is resolved."""
+    from lms.llm import api as llm_api
+    from lms.llm import study_coach_context
+
+    client, factory = api_client
+    with factory() as session:
+        ids = _seed_local_only_human_prompt(session)
+    # Simulate drift or corrupt rows: a value outside SOURCE_VISIBILITIES is fail-closed.
+    monkeypatch.setattr(study_coach_context, "SOURCE_VISIBILITIES", ("public",))
+    resolutions: list[bool] = []
+
+    def forbidden_client():
+        resolutions.append(True)
+        raise AssertionError("Provider must not be resolved")
+
+    monkeypatch.setattr(llm_api, "_default_client", forbidden_client)
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": ids["learner_id"],
+            "mode": "study-coach",
+            "prompt_id": ids["prompt_id"],
+            "user_message": "Help me study.",
+        },
+    )
+    assert response.status_code == 422
+    assert "unknown source visibility" in response.json()["detail"]
+    assert resolutions == []
+
+
 def test_resolve_unknown_source_visibility_fails_closed(db_session: Session) -> None:
     from types import SimpleNamespace
 
