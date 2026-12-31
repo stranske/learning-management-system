@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 import lms.feedback.scoring as scoring_module
 from lms.auth.login import require_authenticated_user
-from lms.auth.models import User, utc_now
+from lms.auth.models import User
 from lms.db.base import Base
 from lms.db.session import get_session
 from lms.evidence.models import EvidenceRecord
