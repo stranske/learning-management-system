@@ -215,7 +215,9 @@ def _linked_review_schedules(
 ) -> list[ReviewSchedule]:
     return list(
         session.scalars(
-            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == review_queue_item_id)
+            select(ReviewSchedule).where(
+                ReviewSchedule.review_queue_item_id == review_queue_item_id
+            )
         )
     )
 
@@ -248,7 +250,11 @@ def re_engage_stale_review_queue_item(
     for event in reversed(log.get("events", [])):
         if isinstance(event, dict) and event.get("rule") == "mark-stale":
             candidate = event.get("original_reason_code")
-            if isinstance(candidate, str) and candidate in {"new-learning", "due-review", "overdue"}:
+            if isinstance(candidate, str) and candidate in {
+                "new-learning",
+                "due-review",
+                "overdue",
+            }:
                 restored_reason = candidate
             break
 
