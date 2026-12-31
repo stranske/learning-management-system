@@ -415,6 +415,19 @@ def test_stale_re_engage_and_retire_persist_across_review_reload(
     assert reengage_response.status_code == 303
     assert retire_response.status_code == 303
 
+    repeat_reengage = client.post(
+        f"/app/learner/reviews/{reengage_id}/re-engage",
+        data={"learner_id": "learner-stale-actions"},
+        follow_redirects=False,
+    )
+    repeat_retire = client.post(
+        f"/app/learner/reviews/{retire_id}/retire",
+        data={"learner_id": "learner-stale-actions"},
+        follow_redirects=False,
+    )
+    assert repeat_reengage.status_code == 303
+    assert repeat_retire.status_code == 303
+
     client.get("/app/learner/reviews?learner_id=learner-stale-actions")
 
     with session_factory() as session:

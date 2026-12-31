@@ -230,6 +230,11 @@ def _append_queue_decision_event(item: ReviewQueueItem, event: dict[str, Any]) -
     item.decision_log = log
 
 
+def _has_decision_rule(item: ReviewQueueItem, rule: str) -> bool:
+    events = (item.decision_log or {}).get("events", [])
+    return any(isinstance(event, dict) and event.get("rule") == rule for event in events)
+
+
 def re_engage_stale_review_queue_item(
     session: Session,
     *,
@@ -243,6 +248,8 @@ def re_engage_stale_review_queue_item(
     if item.status != "pending":
         return item
     if item.reason_code != "stale":
+        if _has_decision_rule(item, "stale-re-engage"):
+            return item
         raise ValueError("only stale queue items can be re-engaged")
 
     restored_reason = "new-learning"
@@ -298,6 +305,8 @@ def retire_stale_review_queue_item(
     if item.status == "skipped":
         return item
     if item.reason_code != "stale":
+        if item.status == "pending" and _has_decision_rule(item, "stale-re-engage"):
+            return item
         raise ValueError("only stale queue items can be retired")
 
     decision_now = utc_now()

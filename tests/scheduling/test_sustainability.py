@@ -251,6 +251,60 @@ def test_stale_re_engage_and_retire_update_schedules_without_successful_review(
     assert complete_events == []
 
 
+def test_stale_re_engage_and_retire_are_idempotent(db_session: Session) -> None:
+    """Repeated re-engage or retire after success does not raise or append duplicate events."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    reengage_item = seed_new_learning_item(
+        db_session,
+        learner_id="learner-reengage-idempotent",
+        knowledge_node_id="node-reengage-idempotent",
+        now=fixed_now - timedelta(days=90),
+    )
+    retire_item = seed_new_learning_item(
+        db_session,
+        learner_id="learner-retire-idempotent",
+        knowledge_node_id="node-retire-idempotent",
+        now=fixed_now - timedelta(days=90),
+    )
+    mark_stale_queue_items(db_session, learner_id="learner-reengage-idempotent", now=fixed_now)
+    mark_stale_queue_items(db_session, learner_id="learner-retire-idempotent", now=fixed_now)
+
+    re_engage_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=reengage_item.id,
+        actor_id="user-1",
+    )
+    re_engage_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=reengage_item.id,
+        actor_id="user-1",
+    )
+    retire_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=retire_item.id,
+        actor_id="user-1",
+    )
+    retire_stale_review_queue_item(
+        db_session,
+        review_queue_item_id=retire_item.id,
+        actor_id="user-1",
+    )
+    db_session.commit()
+
+    reengage_events = [
+        event
+        for event in reengage_item.decision_log.get("events", [])
+        if isinstance(event, dict) and event.get("rule") == "stale-re-engage"
+    ]
+    retire_events = [
+        event
+        for event in retire_item.decision_log.get("events", [])
+        if isinstance(event, dict) and event.get("rule") == "stale-retired"
+    ]
+    assert len(reengage_events) == 1
+    assert len(retire_events) == 1
+
+
 def test_stale_items_sort_behind_fresh_items(db_session: Session) -> None:
     """Fresh due-review items precede older stale items in the overview."""
     fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)

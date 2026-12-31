@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import urllib.request
+from collections.abc import Callable
 from http.client import HTTPMessage
 from pathlib import Path
 from typing import IO
@@ -46,6 +47,21 @@ from lms.sources.repository import scan_source_references
 URL_FETCH_TIMEOUT_SECONDS = 30
 
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+
+def _positive_int_at_least(minimum: int) -> Callable[[str], int]:
+    """Argparse type factory for integers with a lower bound."""
+
+    def convert(value: str) -> int:
+        try:
+            parsed = int(value, 10)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError(f"invalid int value: {value!r}") from exc
+        if parsed < minimum:
+            raise argparse.ArgumentTypeError(f"must be at least {minimum}")
+        return parsed
+
+    return convert
 
 
 class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -390,7 +406,7 @@ def main() -> None:
     mark_stale_parser.add_argument("--learner-id", required=True, metavar="ID")
     mark_stale_parser.add_argument(
         "--stale-after-days",
-        type=int,
+        type=_positive_int_at_least(1),
         default=None,
         help="override stale threshold days (default: scheduler policy default)",
     )
