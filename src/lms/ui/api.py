@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from lms.analytics.calibration import calibration_for_learner
 from lms.auth.login import SettingsDep
-from lms.auth.models import utc_now
+from lms.auth.models import User, utc_now
 from lms.capability.models import CapabilityTarget, MaintenancePlan
 from lms.capability.repository import list_capability_targets, list_maintenance_plans
 from lms.cases.repository import add_decision_point, create_case, get_case, list_cases
@@ -58,7 +58,13 @@ from lms.learners.identity import (
     require_learner_ownership,
     resolve_learner_id,
 )
-from lms.learners.models import GOAL_STATUSES, Learner, LearnerReflection, LearningGoal
+from lms.learners.models import (
+    GOAL_STATUSES,
+    Learner,
+    LearnerReflection,
+    LearningGoal,
+    learning_goal_nodes,
+)
 from lms.learners.repository import (
     create_learning_goal,
     goal_progress_for_learner,
@@ -84,13 +90,17 @@ from lms.scheduling.repository import (
     list_review_policies,
     list_review_schedules,
     list_scheduler_decisions,
+    re_engage_stale_review_queue_item,
+    retire_stale_review_queue_item,
 )
 from lms.scheduling.service import (
     DEFAULT_DAILY_CAP,
     ReviewQueueOverview,
     SchedulerSettings,
+    classify_stale_review_queue_items,
     get_review_queue_overview,
 )
+from lms.settings import Settings
 from lms.sources.models import SourceReference
 from lms.sources.repository import list_source_references
 from lms.ui.attempts import _attempt_feedback_surface
@@ -477,6 +487,96 @@ async def complete_review_from_ui_route(
     )
 
 
+async def _stale_action_from_ui_redirect(
+    *,
+    review_queue_item_id: str,
+    request: Request,
+    session: Session,
+    settings: Settings,
+    current_user: User,
+    action: str,
+) -> RedirectResponse:
+    raw_form = parse_qs((await request.body()).decode(), keep_blank_values=True)
+    form = {key: values[-1] for key, values in raw_form.items()}
+    learner_id = resolve_learner_id(
+        session,
+        user=current_user,
+        settings=settings,
+        requested=form.get("learner_id") or None,
+    )
+    item = session.get(ReviewQueueItem, review_queue_item_id)
+    if item is None or item.learner_id != learner_id:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Review queue item not found for this learner.",
+        )
+    try:
+        if action == "re-engage":
+            re_engage_stale_review_queue_item(
+                session,
+                review_queue_item_id=review_queue_item_id,
+                actor_id=current_user.id,
+            )
+        else:
+            retire_stale_review_queue_item(
+                session,
+                review_queue_item_id=review_queue_item_id,
+                actor_id=current_user.id,
+            )
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    session.commit()
+    node = session.get(KnowledgeNode, item.knowledge_node_id)
+    scope_query = (
+        "&ownership_scope=institutional"
+        if node is not None and node.ownership_scope == "institutional"
+        else ""
+    )
+    return RedirectResponse(
+        url=f"/app/learner/reviews?learner_id={quote_plus(learner_id)}{scope_query}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/app/learner/reviews/{review_queue_item_id}/re-engage")
+async def re_engage_stale_from_ui_route(
+    review_queue_item_id: str,
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+    current_user: CurrentUserDep,
+) -> RedirectResponse:
+    """Re-engage a stale review item from the Review surface."""
+    return await _stale_action_from_ui_redirect(
+        review_queue_item_id=review_queue_item_id,
+        request=request,
+        session=session,
+        settings=settings,
+        current_user=current_user,
+        action="re-engage",
+    )
+
+
+@router.post("/app/learner/reviews/{review_queue_item_id}/retire")
+async def retire_stale_from_ui_route(
+    review_queue_item_id: str,
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+    current_user: CurrentUserDep,
+) -> RedirectResponse:
+    """Retire a stale review item from the Review surface."""
+    return await _stale_action_from_ui_redirect(
+        review_queue_item_id=review_queue_item_id,
+        request=request,
+        session=session,
+        settings=settings,
+        current_user=current_user,
+        action="retire",
+    )
+
+
 def _review_surface(
     *, session: Session, learner_id: str, daily_cap: int | None, ownership_scope: OwnershipScope
 ) -> str:
@@ -485,6 +585,8 @@ def _review_surface(
     if effective_cap is None:
         learner = session.get(Learner, learner_id)
         effective_cap = learner.daily_item_cap if learner is not None else DEFAULT_DAILY_CAP
+    classify_stale_review_queue_items(session, learner_id=learner_id)
+    session.commit()
     overview = get_review_queue_overview(
         session,
         learner_id=learner_id,
@@ -510,6 +612,7 @@ def _review_surface(
             f"due {escape(_relative_day(item.due_at, zone))}</small>"
             f"{_attempt_link(session, item)}"
             f"{_complete_review_form(item)}"
+            f"{_stale_resolution_controls(session, item)}"
             "</li>"
         )
         for item in overview.items
@@ -567,7 +670,6 @@ def _review_surface(
           <section aria-labelledby="controls-heading">
             <h2 id="controls-heading">Review controls</h2>
             <button type="button" data-action="pause-review" disabled>Pause review</button>
-            <button type="button" data-action="mark-stale" disabled>Mark stale</button>
             <button type="button" data-action="resume-review" disabled>Resume</button>
           </section>
         </main>
@@ -659,6 +761,54 @@ def _complete_review_form(item: ReviewQueueItem) -> str:
         f'<input type="hidden" name="learner_id" value="{escape(item.learner_id)}">'
         f'<button type="submit">{button_label}</button>'
         "</form>"
+    )
+
+
+def _learning_goal_for_node(
+    session: Session, *, learner_id: str, knowledge_node_id: str
+) -> LearningGoal | None:
+    goal = session.scalars(
+        select(LearningGoal)
+        .join(learning_goal_nodes)
+        .where(
+            LearningGoal.learner_id == learner_id,
+            learning_goal_nodes.c.knowledge_node_id == knowledge_node_id,
+        )
+        .limit(1)
+    ).first()
+    return goal
+
+
+def _stale_resolution_controls(session: Session, item: ReviewQueueItem) -> str:
+    """Per-row re-engage, retire, and goal-adjust controls for stale queue items."""
+    if item.status != "pending" or item.reason_code != "stale":
+        return ""
+    goal = _learning_goal_for_node(
+        session,
+        learner_id=item.learner_id,
+        knowledge_node_id=item.knowledge_node_id,
+    )
+    goal_link = ""
+    if goal is not None:
+        goal_link = (
+            f'<a class="stale-adjust-goal" href="/app/author/goals?learner_id='
+            f"{escape(item.learner_id)}&amp;ownership_scope={escape(goal.ownership_scope)}"
+            f'">Adjust learning goal</a>'
+        )
+    return (
+        '<div class="stale-resolution">'
+        f'<form method="post" action="/app/learner/reviews/{escape(item.id)}/re-engage" '
+        'class="stale-re-engage">'
+        f'<input type="hidden" name="learner_id" value="{escape(item.learner_id)}">'
+        f'<button type="submit" data-action="stale-re-engage">Re-engage</button>'
+        "</form>"
+        f'<form method="post" action="/app/learner/reviews/{escape(item.id)}/retire" '
+        'class="stale-retire">'
+        f'<input type="hidden" name="learner_id" value="{escape(item.learner_id)}">'
+        f'<button type="submit" data-action="stale-retire">Retire</button>'
+        "</form>"
+        f"{goal_link}"
+        "</div>"
     )
 
 
