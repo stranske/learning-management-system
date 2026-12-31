@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Generator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import Mock
 
 import pytest
@@ -14,7 +14,7 @@ from sqlalchemy.pool import StaticPool
 
 import lms.feedback.scoring as scoring_module
 from lms.auth.login import require_authenticated_user
-from lms.auth.models import User
+from lms.auth.models import User, utc_now
 from lms.db.base import Base
 from lms.db.session import get_session
 from lms.evidence.models import EvidenceRecord
@@ -792,3 +792,140 @@ def test_deployed_scheduler_decisions_resolve_owner_and_reject_foreign_learner(
 
     foreign = client.get("/scheduler-decisions", params={"learner_id": "learner-other"})
     assert foreign.status_code in {403, 404}
+
+
+def test_review_pause_route_persists_window_and_freezes_items(
+    scheduling_api_client: tuple[TestClient, sessionmaker[Session], User],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST review-pause stores the window and defers due queue items."""
+    client, session_factory, current_user = scheduling_api_client
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    with session_factory() as session:
+        session.add(
+            Learner(id="learner-pause-api", user_id=current_user.id, display_name="Pause API")
+        )
+        node = create_knowledge_node(
+            session,
+            title="Pause API node",
+            knowledge_type="conceptual",
+            scope="personal",
+            actor_id=current_user.id,
+            status="published",
+        )
+        item = create_review_queue_item(
+            session,
+            learner_id="learner-pause-api",
+            knowledge_node_id=node.id,
+            reason_code="due-review",
+            reason_explanation="Due before vacation.",
+            due_at=fixed_now - timedelta(hours=1),
+            decision_log={"rule": "test"},
+        )
+        session.commit()
+        item_id = item.id
+
+    monkeypatch.setattr(scheduling_service, "utc_now", lambda: fixed_now)
+    response = client.post(
+        "/learners/learner-pause-api/review-pause",
+        json={"pause_until": pause_until.isoformat()},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["learner_id"] == "learner-pause-api"
+    assert payload["queue_items_affected"] == 1
+    assert _aware(datetime.fromisoformat(payload["review_pause_until"])) == pause_until
+
+    with session_factory() as session:
+        learner = session.get(Learner, "learner-pause-api")
+        assert learner is not None
+        assert learner.review_pause_started_at is not None
+        assert _aware(learner.review_pause_until) == pause_until
+        refreshed = session.get(ReviewQueueItem, item_id)
+        assert refreshed is not None
+        assert _aware(refreshed.due_at) == pause_until
+
+
+def test_deployed_review_pause_rejects_foreign_learner(
+    deployed_scheduling_api_client: tuple[TestClient, sessionmaker[Session], User],
+) -> None:
+    """Deployed mode refuses pause/resume for another user's learner."""
+    client, session_factory, current_user = deployed_scheduling_api_client
+    other_user = User(id="user-foreign-pause", username="foreign", display_name="Foreign")
+    pause_until = (utc_now() + timedelta(days=3)).isoformat()
+    with session_factory() as session:
+        session.add(other_user)
+        session.add(
+            Learner(id="learner-foreign-pause", user_id=other_user.id, display_name="Foreign")
+        )
+        session.commit()
+
+    pause = client.post(
+        "/learners/learner-foreign-pause/review-pause",
+        json={"pause_until": pause_until},
+    )
+    assert pause.status_code == 404
+
+    resume = client.post("/learners/learner-foreign-pause/review-resume")
+    assert resume.status_code == 404
+
+
+def test_review_resume_route_clears_window_and_ramps_backlog(
+    scheduling_api_client: tuple[TestClient, sessionmaker[Session], User],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST review-resume clears pause fields and spreads items due at resume time."""
+    client, session_factory, current_user = scheduling_api_client
+    fixed_now = datetime(2026, 6, 8, 12, 0, 0, tzinfo=UTC)
+    pause_until = datetime(2026, 6, 7, 12, 0, 0, tzinfo=UTC)
+    with session_factory() as session:
+        session.add(
+            Learner(
+                id="learner-resume-api",
+                user_id=current_user.id,
+                display_name="Resume API",
+                review_pause_started_at=datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC),
+                review_pause_until=pause_until,
+            )
+        )
+        for index in range(4):
+            node = create_knowledge_node(
+                session,
+                title=f"Resume node {index}",
+                knowledge_type="conceptual",
+                scope="personal",
+                actor_id=current_user.id,
+                status="published",
+            )
+            create_review_queue_item(
+                session,
+                learner_id="learner-resume-api",
+                knowledge_node_id=node.id,
+                reason_code="due-review",
+                reason_explanation="Frozen for vacation.",
+                due_at=pause_until,
+                decision_log={"rule": "test"},
+            )
+        session.commit()
+
+    monkeypatch.setattr(scheduling_service, "utc_now", lambda: fixed_now)
+    response = client.post(
+        "/learners/learner-resume-api/review-resume",
+        params={"resume_daily_cap": 2},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["review_pause_started_at"] is None
+    assert payload["review_pause_until"] is None
+    assert payload["queue_items_affected"] == 4
+
+    with session_factory() as session:
+        items = list(
+            session.scalars(
+                select(ReviewQueueItem).where(ReviewQueueItem.learner_id == "learner-resume-api")
+            )
+        )
+        due_dates = [_aware(item.due_at) for item in items]
+        assert due_dates.count(fixed_now) == 2
+        assert due_dates.count(fixed_now + timedelta(days=1)) == 2

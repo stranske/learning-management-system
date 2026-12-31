@@ -368,6 +368,62 @@ def _append_decision_event(item: ReviewQueueItem, event: dict[str, Any]) -> None
     item.decision_log = log
 
 
+def start_learner_review_pause(
+    session: Session,
+    *,
+    learner_id: str,
+    pause_until: datetime,
+    now: datetime | None = None,
+) -> tuple[Learner, int]:
+    """Persist a pause window on the learner and freeze due queue items."""
+    decision_now = now or utc_now()
+    if pause_until <= decision_now:
+        raise ValueError("pause_until must be after the current time")
+    learner = session.get(Learner, learner_id)
+    if learner is None:
+        raise LookupError(f"learner {learner_id!r} not found")
+    if (
+        learner.review_pause_started_at is not None
+        and learner.review_pause_until is not None
+        and learner.review_pause_until > decision_now
+    ):
+        raise ValueError("review pause is already active")
+    learner.review_pause_started_at = decision_now
+    learner.review_pause_until = pause_until
+    frozen_count = freeze_due_items_for_pause(
+        session,
+        learner_id=learner_id,
+        pause_until=pause_until,
+        now=decision_now,
+    )
+    return learner, frozen_count
+
+
+def end_learner_review_pause(
+    session: Session,
+    *,
+    learner_id: str,
+    resume_daily_cap: int = DEFAULT_RESUME_DAILY_CAP,
+    now: datetime | None = None,
+) -> tuple[Learner, int]:
+    """Clear the learner pause window and spread any due backlog gradually."""
+    decision_now = now or utc_now()
+    learner = session.get(Learner, learner_id)
+    if learner is None:
+        raise LookupError(f"learner {learner_id!r} not found")
+    if learner.review_pause_started_at is None or learner.review_pause_until is None:
+        raise ValueError("no active review pause")
+    learner.review_pause_started_at = None
+    learner.review_pause_until = None
+    ramped_count = apply_resume_ramp(
+        session,
+        learner_id=learner_id,
+        daily_cap=resume_daily_cap,
+        now=decision_now,
+    )
+    return learner, ramped_count
+
+
 def freeze_due_items_for_pause(
     session: Session,
     *,

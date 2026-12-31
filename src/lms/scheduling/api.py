@@ -31,6 +31,8 @@ from lms.scheduling.schemas import (
     ReasonCode,
     RemediationTriggerCreate,
     RemediationTriggerRead,
+    ReviewPauseCreate,
+    ReviewPauseStateRead,
     ReviewPolicyRead,
     ReviewQueueItemRead,
     ReviewQueueResponse,
@@ -38,7 +40,14 @@ from lms.scheduling.schemas import (
     SchedulerDecisionRead,
     ScheduleState,
 )
-from lms.scheduling.service import DEFAULT_DAILY_CAP, SchedulerSettings, get_review_queue_overview
+from lms.scheduling.service import (
+    DEFAULT_DAILY_CAP,
+    DEFAULT_RESUME_DAILY_CAP,
+    SchedulerSettings,
+    end_learner_review_pause,
+    get_review_queue_overview,
+    start_learner_review_pause,
+)
 
 router = APIRouter(tags=["scheduling"])
 SessionDep = Annotated[Session, Depends(get_session)]
@@ -139,6 +148,91 @@ def list_review_queue_route(
         ),
         items=items,
     )
+
+
+def _review_pause_state_read(
+    learner: Learner, *, queue_items_affected: int
+) -> ReviewPauseStateRead:
+    return ReviewPauseStateRead(
+        learner_id=learner.id,
+        review_pause_started_at=learner.review_pause_started_at,
+        review_pause_until=learner.review_pause_until,
+        queue_items_affected=queue_items_affected,
+    )
+
+
+@router.post(
+    "/learners/{learner_id}/review-pause",
+    response_model=ReviewPauseStateRead,
+)
+def start_review_pause_route(
+    learner_id: str,
+    payload: ReviewPauseCreate,
+    session: SessionDep,
+    current_user: CurrentUserDep,
+    settings: SettingsDep,
+) -> ReviewPauseStateRead:
+    """Start a vacation window: freeze due reviews until ``pause_until``."""
+    require_learner_ownership(session, user=current_user, settings=settings, learner_id=learner_id)
+    try:
+        learner, frozen_count = start_learner_review_pause(
+            session,
+            learner_id=learner_id,
+            pause_until=payload.pause_until,
+        )
+    except LookupError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        ) from exc
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    session.commit()
+    session.refresh(learner)
+    return _review_pause_state_read(learner, queue_items_affected=frozen_count)
+
+
+@router.post(
+    "/learners/{learner_id}/review-resume",
+    response_model=ReviewPauseStateRead,
+)
+def resume_review_pause_route(
+    learner_id: str,
+    session: SessionDep,
+    current_user: CurrentUserDep,
+    settings: SettingsDep,
+    resume_daily_cap: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            le=100,
+            description="Gradual resume cap; defaults to the scheduler resume ramp.",
+        ),
+    ] = None,
+) -> ReviewPauseStateRead:
+    """End an active pause and spread any due backlog over subsequent days."""
+    require_learner_ownership(session, user=current_user, settings=settings, learner_id=learner_id)
+    cap = resume_daily_cap if resume_daily_cap is not None else DEFAULT_RESUME_DAILY_CAP
+    try:
+        learner, ramped_count = end_learner_review_pause(
+            session,
+            learner_id=learner_id,
+            resume_daily_cap=cap,
+        )
+    except LookupError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        ) from exc
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    session.commit()
+    session.refresh(learner)
+    return _review_pause_state_read(learner, queue_items_affected=ramped_count)
 
 
 @router.post(
