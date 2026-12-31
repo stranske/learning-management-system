@@ -13,6 +13,7 @@ passes (pytest exit 0).
 from __future__ import annotations
 
 import re
+from datetime import timedelta
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, urlparse
 
@@ -386,6 +387,7 @@ def _seed_goal(
     prompt_id: str | None,
     status: str = "active",
     mastered: bool = False,
+    prerequisite_title: str | None = None,
 ) -> str:
     """Create a one-topic goal, optionally with a published prompt or mastered topic."""
     from lms.evidence.repository import create_evidence_record
@@ -408,6 +410,24 @@ def _seed_goal(
         ownership_scope="personal",
         status=status,
     )
+    if prerequisite_title is not None:
+        prerequisite = create_knowledge_node(
+            session,
+            title=prerequisite_title,
+            knowledge_type="conceptual",
+            scope="personal",
+            actor_id="author-1",
+            status="published",
+        )
+        create_knowledge_edge(
+            session,
+            source_node_id=node.id,
+            target_node_id=prerequisite.id,
+            edge_type="prerequisite",
+            scope="personal",
+            actor_id="author-1",
+            status="published",
+        )
     if prompt_id is not None:
         prompt = Prompt(
             id=prompt_id,
@@ -531,3 +551,63 @@ def test_draft_prerequisite_prompt_blocks_target_without_offering_target_link(
         assert "Target topic" in html
         assert "Prerequisite topic" in html
         assert "blocked" in html.lower()
+
+
+def _order_active_goals(session: Session, *, first_id: str, second_id: str) -> None:
+    # The route lists active goals newest first.
+    first = session.get_one(LearningGoal, first_id)
+    second = session.get_one(LearningGoal, second_id)
+    first.created_at = second.created_at + timedelta(days=1)
+    session.commit()
+
+
+def test_practice_next_without_goal_id_prefers_actionable_goal_over_blocked_first_goal(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        blocked_id = _seed_goal(
+            session,
+            title="Blocked topic",
+            prompt_id="prompt-blocked-target",
+            prerequisite_title="Promptless prerequisite",
+        )
+        actionable_id = _seed_goal(session, title="Open topic", prompt_id="prompt-open")
+        _order_active_goals(session, first_id=blocked_id, second_id=actionable_id)
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    assert _attempt_prompt_ids(response.text) == ["prompt-open"]
+    assert "prompt-blocked-target" not in response.text
+
+
+def test_practice_next_without_goal_id_shows_first_blocker_when_both_goals_are_blocked(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+) -> None:
+    client, session_factory = api_client
+    with session_factory() as session:
+        first_id = _seed_goal(
+            session,
+            title="First target topic",
+            prompt_id="prompt-first-target",
+            prerequisite_title="First prerequisite topic",
+        )
+        second_id = _seed_goal(
+            session,
+            title="Second target topic",
+            prompt_id="prompt-second-target",
+            prerequisite_title="Second prerequisite topic",
+        )
+        _order_active_goals(session, first_id=first_id, second_id=second_id)
+
+    response = client.get(f"{PRACTICE_NEXT_PATH}?learner_id=learner-1")
+
+    assert response.status_code == 200
+    html = response.text
+    assert "First target topic" in html
+    assert "First prerequisite topic" in html
+    assert "Second target topic" not in html
+    assert "Second prerequisite topic" not in html
+    assert _attempt_prompt_ids(html) == []
+    assert "blocked" in html.lower()
