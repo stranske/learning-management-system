@@ -279,6 +279,24 @@ def test_applying_writes_the_records(db_session: Session, tmp_path: Path):
     assert db_session.get(User, "user-1") is not None
 
 
+def test_dry_run_rejects_wrong_source_scope_on_edge(db_session: Session, tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _node_line("node-src", ownership_scope="personal"),
+        _node_line("node-tgt", ownership_scope="personal"),
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id="node-tgt",
+            source_scope="institutional",
+            target_scope="personal",
+        ),
+    )
+
+    with pytest.raises(ExportImportError, match="requested edge scope 'institutional'"):
+        import_jsonl(db_session, path, dry_run=True)
+
+
 def test_dry_run_rejects_edge_whose_scopes_disagree_with_same_file_nodes(
     db_session: Session, tmp_path: Path
 ) -> None:
