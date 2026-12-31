@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from lms.auth.models import User
 from lms.export_import import SCHEMA_VERSION, ExportImportError, import_jsonl
 from lms.graphs.models import KnowledgeNode
+from lms.graphs.repository import create_knowledge_node
 
 
 def _write(tmp_path: Path, *lines: str) -> Path:
@@ -33,6 +34,47 @@ def _entry(record_type: str = "User", **record) -> str:
     payload = {"id": "user-1", "email": "a@example.test", "username": "a", "display_name": "A"}
     payload.update(record)
     return json.dumps({"type": record_type, "schema_version": SCHEMA_VERSION, "record": payload})
+
+
+def _node_line(node_id: str, *, ownership_scope: str = "personal", **fields: object) -> str:
+    payload: dict[str, object] = {
+        "id": node_id,
+        "title": f"Node {node_id}",
+        "knowledge_type": "conceptual",
+        "ownership_scope": ownership_scope,
+        "status": "published",
+        "provenance": "manual",
+    }
+    payload.update(fields)
+    return json.dumps(
+        {"type": "KnowledgeNode", "schema_version": SCHEMA_VERSION, "record": payload}
+    )
+
+
+def _edge_line(
+    edge_id: str,
+    *,
+    source_node_id: str,
+    target_node_id: str,
+    source_scope: str = "personal",
+    target_scope: str = "personal",
+    is_graph_reference: bool = False,
+    **fields: object,
+) -> str:
+    payload: dict[str, object] = {
+        "id": edge_id,
+        "source_node_id": source_node_id,
+        "target_node_id": target_node_id,
+        "edge_type": "prerequisite",
+        "source_scope": source_scope,
+        "target_scope": target_scope,
+        "is_graph_reference": is_graph_reference,
+        "status": "published",
+    }
+    payload.update(fields)
+    return json.dumps(
+        {"type": "KnowledgeEdge", "schema_version": SCHEMA_VERSION, "record": payload}
+    )
 
 
 # ---------------------------------------------------------------------------------------------
@@ -309,6 +351,165 @@ def test_required_field_rejects_absent_and_explicit_null(
         match=f"KnowledgeNode:{node_id} missing required field title",
     ):
         import_jsonl(db_session, _write(tmp_path, line), dry_run=True)
+
+
+def test_dry_run_rejects_wrong_source_scope_on_edge(db_session: Session, tmp_path: Path) -> None:
+    path = _write(
+        tmp_path,
+        _node_line("node-src", ownership_scope="personal"),
+        _node_line("node-tgt", ownership_scope="personal"),
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id="node-tgt",
+            source_scope="institutional",
+            target_scope="personal",
+        ),
+    )
+
+    with pytest.raises(ExportImportError, match="requested edge scope 'institutional'"):
+        import_jsonl(db_session, path, dry_run=True)
+
+
+def test_dry_run_rejects_edge_whose_scopes_disagree_with_same_file_nodes(
+    db_session: Session, tmp_path: Path
+) -> None:
+    path = _write(
+        tmp_path,
+        _node_line("node-src", ownership_scope="personal"),
+        _node_line("node-tgt", ownership_scope="institutional"),
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id="node-tgt",
+            source_scope="personal",
+            target_scope="personal",
+        ),
+    )
+
+    with pytest.raises(ExportImportError, match="KnowledgeEdge:edge-bad"):
+        import_jsonl(db_session, path, dry_run=True)
+
+
+def test_dry_run_rejects_scope_mismatch_when_edge_precedes_its_nodes(
+    db_session: Session, tmp_path: Path
+) -> None:
+    path = _write(
+        tmp_path,
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id="node-tgt",
+            source_scope="personal",
+            target_scope="personal",
+        ),
+        _node_line("node-src", ownership_scope="personal"),
+        _node_line("node-tgt", ownership_scope="institutional"),
+    )
+
+    with pytest.raises(
+        ExportImportError, match=r"target endpoint 'node-tgt' scope 'institutional'"
+    ):
+        import_jsonl(db_session, path, dry_run=True)
+
+
+def test_dry_run_rejects_scope_mismatch_against_pre_existing_node(
+    db_session: Session, tmp_path: Path
+) -> None:
+    institutional = create_knowledge_node(
+        db_session,
+        title="Institutional anchor",
+        knowledge_type="conceptual",
+        scope="institutional",
+        actor_id="user:alice",
+    )
+    db_session.commit()
+
+    path = _write(
+        tmp_path,
+        _node_line("node-src", ownership_scope="personal"),
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id=institutional.id,
+            source_scope="personal",
+            target_scope="personal",
+        ),
+    )
+
+    with pytest.raises(
+        ExportImportError,
+        match=rf"target endpoint '{institutional.id}' scope 'institutional'",
+    ):
+        import_jsonl(db_session, path, dry_run=True)
+
+    assert db_session.get(KnowledgeNode, institutional.id) is not None
+
+
+def test_dry_run_rejects_unflagged_cross_scope_edge_with_matching_node_scopes(
+    db_session: Session, tmp_path: Path
+) -> None:
+    path = _write(
+        tmp_path,
+        _node_line("node-src", ownership_scope="personal"),
+        _node_line("node-tgt", ownership_scope="institutional"),
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id="node-tgt",
+            source_scope="personal",
+            target_scope="institutional",
+            is_graph_reference=False,
+        ),
+    )
+
+    with pytest.raises(ExportImportError, match="is_graph_reference=True"):
+        import_jsonl(db_session, path, dry_run=True)
+
+
+def test_dry_run_rejects_graph_reference_with_incorrect_endpoint_labels(
+    db_session: Session, tmp_path: Path
+) -> None:
+    path = _write(
+        tmp_path,
+        _node_line("node-src", ownership_scope="personal"),
+        _node_line("node-tgt", ownership_scope="institutional"),
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id="node-tgt",
+            source_scope="personal",
+            target_scope="personal",
+            is_graph_reference=True,
+        ),
+    )
+
+    with pytest.raises(ExportImportError, match=r"target endpoint 'node-tgt'"):
+        import_jsonl(db_session, path, dry_run=True)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_apply_rejects_scope_mismatch_without_writing_rows(
+    db_session: Session, tmp_path: Path, dry_run: bool
+) -> None:
+    path = _write(
+        tmp_path,
+        _node_line("node-src", ownership_scope="personal"),
+        _node_line("node-tgt", ownership_scope="institutional"),
+        _edge_line(
+            "edge-bad",
+            source_node_id="node-src",
+            target_node_id="node-tgt",
+            source_scope="personal",
+            target_scope="personal",
+        ),
+    )
+
+    with pytest.raises(ExportImportError):
+        import_jsonl(db_session, path, dry_run=dry_run)
+
+    assert db_session.get(KnowledgeNode, "node-src") is None
+    assert db_session.get(KnowledgeNode, "node-tgt") is None
 
 
 def test_a_file_that_fails_validation_writes_nothing(db_session: Session, tmp_path: Path):

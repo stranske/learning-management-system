@@ -35,6 +35,11 @@ from lms.llm.models import (
     TraceClassName,
 )
 from lms.llm.providers import build_default_providers
+from lms.llm.study_coach_context import (
+    ResolvedStudyCoachPrompt,
+    StudyCoachContextError,
+    resolve_study_coach_prompt_context,
+)
 from lms.llm.trace_controls import apply_trace_control
 from lms.prompts.models import Prompt
 from lms.prompts.repository import get_prompt, require_publishable_prompt
@@ -370,7 +375,7 @@ def _validate_study_coach_session_boundary(
     prompt_id: str | None,
     source_constraints: list[str],
     enforce_ownership: bool,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, ...], Prompt | None]:
     """Validate then resolve mandatory canonical prompt citations before providers."""
     prompt: Prompt | None = None
     if prompt_id is not None:
@@ -398,10 +403,25 @@ def _validate_study_coach_session_boundary(
             )
 
     if prompt is None:
-        return tuple(source_constraints)
+        return tuple(source_constraints), None
     # One stable locator per linked reference, never both its id and locator.
     # An allowed caller subset/alias cannot remove another required reference.
-    return tuple(sorted({reference.stable_locator for reference in prompt.source_references}))
+    return (
+        tuple(sorted({reference.stable_locator for reference in prompt.source_references})),
+        prompt,
+    )
+
+
+def _resolve_study_coach_prompt_context(
+    session: Session,
+    prompt: Prompt | None,
+) -> ResolvedStudyCoachPrompt:
+    if prompt is None:
+        return ResolvedStudyCoachPrompt(None, None, ())
+    try:
+        return resolve_study_coach_prompt_context(session, prompt)
+    except StudyCoachContextError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _validate_skill_consistency(
@@ -646,13 +666,14 @@ def create_llm_session_route(
     )
     # Boundary check before client resolution / provider routing: unknown prompts
     # and unauthorized source references must never reach a configured adapter.
-    source_constraints = _validate_study_coach_session_boundary(
+    source_constraints, linked_prompt = _validate_study_coach_session_boundary(
         session,
         learner_id=payload.learner_id,
         prompt_id=payload.prompt_id,
         source_constraints=list(payload.source_constraints),
         enforce_ownership=settings.auth_required,
     )
+    resolved_prompt = _resolve_study_coach_prompt_context(session, linked_prompt)
     _, skill = _validate_feedback_event_links(
         session,
         learner_id=payload.learner_id,
@@ -666,6 +687,9 @@ def create_llm_session_route(
         learner_id=payload.learner_id,
         user_message=payload.user_message,
         prompt_id=payload.prompt_id,
+        retrieval_question=resolved_prompt.retrieval_question,
+        authoring_method=resolved_prompt.authoring_method,
+        source_passages=resolved_prompt.source_passages,
         mastery_context=payload.mastery_context,
         source_constraints=source_constraints,
         assessment_restricted=payload.assessment_restricted,
