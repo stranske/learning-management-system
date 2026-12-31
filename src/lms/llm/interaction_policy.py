@@ -64,6 +64,24 @@ RETRIEVAL_QUESTION_BEGIN = "--- BEGIN RETRIEVAL QUESTION ---"
 RETRIEVAL_QUESTION_END = "--- END RETRIEVAL QUESTION ---"
 SOURCE_EXCERPTS_BEGIN = "--- BEGIN SOURCE EXCERPTS ---"
 SOURCE_EXCERPTS_END = "--- END SOURCE EXCERPTS ---"
+_UNTRUSTED_SECTION_DELIMITERS = frozenset(
+    {
+        RETRIEVAL_QUESTION_BEGIN,
+        RETRIEVAL_QUESTION_END,
+        SOURCE_EXCERPTS_BEGIN,
+        SOURCE_EXCERPTS_END,
+    }
+)
+
+
+def _sanitize_untrusted_delimited_text(text: str) -> str:
+    """Strip delimiter literals from learner- or source-derived prompt sections."""
+    cleaned: list[str] = []
+    for line in text.splitlines():
+        if line in _UNTRUSTED_SECTION_DELIMITERS:
+            continue
+        cleaned.append(line)
+    return "\n".join(cleaned)
 
 
 @dataclass(frozen=True)
@@ -255,7 +273,7 @@ def build_policy_prompt(context: InteractionContext, decision: PolicyDecision) -
         lines.extend(
             [
                 RETRIEVAL_QUESTION_BEGIN,
-                context.retrieval_question,
+                _sanitize_untrusted_delimited_text(context.retrieval_question),
                 RETRIEVAL_QUESTION_END,
             ]
         )
@@ -263,7 +281,7 @@ def build_policy_prompt(context: InteractionContext, decision: PolicyDecision) -
         lines.append(SOURCE_EXCERPTS_BEGIN)
         for locator, excerpt in context.source_passages:
             lines.append(f"[{locator}]")
-            lines.append(excerpt)
+            lines.append(_sanitize_untrusted_delimited_text(excerpt))
         lines.append(SOURCE_EXCERPTS_END)
     if decision.source_constraints:
         locators = ", ".join(decision.source_constraints)

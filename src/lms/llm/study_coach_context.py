@@ -89,9 +89,14 @@ def _excerpt_for_reference(
     ):
         return target.description.strip()
 
+    goal_node_ids = {node.id for node in prompt.learning_goal.target_nodes}
+    if not goal_node_ids:
+        return None
+
     node = session.scalars(
         select(KnowledgeNode)
         .where(
+            KnowledgeNode.id.in_(goal_node_ids),
             KnowledgeNode.source_reference_id == reference.id,
             KnowledgeNode.provenance.in_(tuple(_IMPORTED_EXCERPT_PROVENANCES)),
             KnowledgeNode.description.is_not(None),
