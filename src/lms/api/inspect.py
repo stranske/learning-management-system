@@ -7,7 +7,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import HTMLResponse
-from sqlalchemy import select
+from sqlalchemy import ColumnElement, select
 from sqlalchemy.orm import Session, selectinload
 
 from lms.analytics.calibration import calibration_for_learner
@@ -139,7 +139,21 @@ def learner_overview_route(
             .limit(25)
         )
     )
-    source_rows: list[SourceReference] = []
+    # A source belongs to a scope through a direct node reference or a prompt;
+    # only sources with neither kind of link are shown in every scope.
+    source_in_scope: ColumnElement[bool] = (
+        select(KnowledgeNode.id)
+        .where(
+            KnowledgeNode.source_reference_id == SourceReference.id,
+            KnowledgeNode.ownership_scope == ownership_scope,
+        )
+        .exists()
+    )
+    source_has_link: ColumnElement[bool] = (
+        select(KnowledgeNode.id)
+        .where(KnowledgeNode.source_reference_id == SourceReference.id)
+        .exists()
+    )
     prompt_rows: list[Any] = []
     if Prompt is not None:
         prompt_rows = list(
@@ -156,7 +170,7 @@ def learner_overview_route(
                 .limit(25)
             )
         )
-        scoped_source_ids = (
+        scoped_prompt_source_ids = (
             select(prompt_source_references.c.source_reference_id)
             .select_from(prompt_source_references)
             .join(Prompt, Prompt.id == prompt_source_references.c.prompt_id)
@@ -168,20 +182,16 @@ def learner_overview_route(
             .where(prompt_source_references.c.source_reference_id == SourceReference.id)
             .exists()
         )
-        source_rows = list(
-            session.scalars(
-                select(SourceReference)
-                .where(SourceReference.id.in_(scoped_source_ids) | ~source_has_prompt)
-                .order_by(SourceReference.captured_at.desc())
-                .limit(25)
-            )
+        source_in_scope = source_in_scope | SourceReference.id.in_(scoped_prompt_source_ids)
+        source_has_link = source_has_link | source_has_prompt
+    source_rows = list(
+        session.scalars(
+            select(SourceReference)
+            .where(source_in_scope | ~source_has_link)
+            .order_by(SourceReference.captured_at.desc())
+            .limit(25)
         )
-    else:
-        source_rows = list(
-            session.scalars(
-                select(SourceReference).order_by(SourceReference.captured_at.desc()).limit(25)
-            )
-        )
+    )
 
     return {
         "learner_id": learner_id,
