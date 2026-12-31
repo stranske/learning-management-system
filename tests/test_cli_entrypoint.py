@@ -672,6 +672,7 @@ def test_replay_eval_uses_environment_llm_config(
     assert "replayed: 1 entries, 1 passed" in capsys.readouterr().out
 
 
+@pytest.mark.llm_usage_persistence
 def test_llm_usage_readout_matches_persisted_receipts(
     db_session: object,
     monkeypatch: pytest.MonkeyPatch,

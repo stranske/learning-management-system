@@ -9,6 +9,7 @@ one-line change.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -27,6 +28,8 @@ from lms.llm.interaction_policy import CoachingIntensity, citation_present
 from lms.llm.models import COACHING_INTENSITIES, LLM_MODES, TRACE_CLASSES, LLMSession
 from lms.llm.providers import ProviderAdapter, ProviderResponse
 from lms.llm.redaction import RedactionResult, redact_pii
+
+_LOGGER = logging.getLogger(__name__)
 
 _EPHEMERAL_DEMOTION_THRESHOLD = 0.5
 
@@ -305,7 +308,10 @@ class LLMClient:
         if self.usage_recorder is None:
             return
         is_synthetic = self.config.force_fake_provider or provider_name == "fake"
-        self.usage_recorder(mode, settled_at, cost_micro_usd, is_synthetic)
+        try:
+            self.usage_recorder(mode, settled_at, cost_micro_usd, is_synthetic)
+        except Exception:
+            _LOGGER.exception("failed to persist LLM usage settlement receipt")
 
     @staticmethod
     def _estimate_cost(provider: ProviderAdapter, *, prompt: str, max_tokens: int | None) -> int:

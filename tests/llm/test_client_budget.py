@@ -676,6 +676,7 @@ def _persisted_fake_client(
     return build_persisted_llm_client(config=config, providers={"fake": fake}, budget=budget)
 
 
+@pytest.mark.llm_usage_persistence
 def test_persisted_usage_reports_prior_day_after_restart(
     db_session: object,
     monkeypatch: pytest.MonkeyPatch,
@@ -724,6 +725,7 @@ class _RejectingSchema:
         raise ValueError("invalid structured output")
 
 
+@pytest.mark.llm_usage_persistence
 def test_validation_failure_after_charge_persists_one_sessionless_receipt(
     db_session: object,
     monkeypatch: pytest.MonkeyPatch,
@@ -749,6 +751,7 @@ def test_validation_failure_after_charge_persists_one_sessionless_receipt(
     assert receipt.cost_micro_usd > 0
 
 
+@pytest.mark.llm_usage_persistence
 def test_citation_fallback_and_failed_adapter_each_count_once(
     db_session: object,
     monkeypatch: pytest.MonkeyPatch,

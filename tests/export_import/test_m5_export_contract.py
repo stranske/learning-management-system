@@ -39,7 +39,7 @@ from lms.feedback.models import (
 )
 from lms.graphs.models import KnowledgeNode
 from lms.learners.models import Learner, LearningGoal
-from lms.llm.models import LLMSession
+from lms.llm.models import LLMSession, LLMUsageReceipt
 from lms.prompts.models import (
     Prompt,
     PromptDriftAcknowledgement,
@@ -277,6 +277,13 @@ def _seed_m5_runtime_records(session: Session) -> None:
         response_summary="evidence-grade summary",
         external_export_allowed=True,
     )
+    llm_usage_receipt = LLMUsageReceipt(
+        id="llm-receipt-1",
+        mode="practice",
+        settled_at=now,
+        cost_micro_usd=42,
+        is_synthetic=True,
+    )
     attempt = Attempt(
         id="attempt-1",
         learner_id=learner.id,
@@ -504,6 +511,7 @@ def _seed_m5_runtime_records(session: Session) -> None:
             prompt_version_snapshot,
             prompt_drift_acknowledgement,
             llm_session,
+            llm_usage_receipt,
             attempt,
             evidence,
             competency,

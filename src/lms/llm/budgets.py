@@ -7,12 +7,15 @@ before a call is issued, not in cross-process spend reconciliation.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
 from lms.llm.exceptions import BudgetExceeded
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _utc_now() -> datetime:
@@ -69,6 +72,7 @@ class DailyBudgetTracker:
     _period_start: date = field(init=False)
     _period_generation: int = field(default=0, init=False)
     _mode_usage: dict[str, ModeUsage] = field(default_factory=dict, init=False)
+    _pending_closed_day: date | None = field(default=None, init=False, repr=False)
     on_previous_day_closed: Callable[[date], None] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -80,14 +84,28 @@ class DailyBudgetTracker:
     def _roll_period_locked(self, today: date) -> None:
         """Drain the previous UTC day's spend before a read or write."""
         if today > self._period_start:
-            closed_day = self._period_start
-            if self.on_previous_day_closed is not None:
-                self.on_previous_day_closed(closed_day)
+            self._pending_closed_day = self._period_start
             self._global_spend = 0
             self._mode_spend.clear()
             self._mode_usage.clear()
             self._period_start = today
             self._period_generation += 1
+
+    def _notify_pending_day_closed(self) -> None:
+        """Invoke the previous-day callback outside the budget lock (best-effort)."""
+        closed_day = self._pending_closed_day
+        if closed_day is None:
+            return
+        self._pending_closed_day = None
+        callback = self.on_previous_day_closed
+        if callback is None:
+            return
+        try:
+            callback(closed_day)
+        except Exception:
+            _LOGGER.exception(
+                "LLM budget previous-day summary failed for %s", closed_day.isoformat()
+            )
 
     def _check_caps_locked(self, mode: str, projected_cost_micro_usd: int) -> None:
         """Raise :class:`BudgetExceeded` if the projected cost breaches a cap.
@@ -136,11 +154,13 @@ class DailyBudgetTracker:
             self._roll_period_locked(self._utc_today())
             self._check_caps_locked(mode, projected_cost_micro_usd)
             self._add_spend_locked(mode, projected_cost_micro_usd)
-            return BudgetReservation(
+            reservation = BudgetReservation(
                 mode=mode,
                 projected_cost_micro_usd=projected_cost_micro_usd,
                 period_generation=self._period_generation,
             )
+        self._notify_pending_day_closed()
+        return reservation
 
     def commit(
         self,
@@ -156,18 +176,21 @@ class DailyBudgetTracker:
             settled_at = self._clock().astimezone(UTC)
             self._roll_period_locked(settled_at.date())
             if reservation.settled:
-                return settled_at
-            if reservation.period_generation == self._period_generation:
-                delta = actual_cost_micro_usd - reservation.projected_cost_micro_usd
-                self._add_spend_locked(reservation.mode, delta)
-            if provider_called:
-                usage = self._mode_usage.get(reservation.mode, ModeUsage())
-                self._mode_usage[reservation.mode] = ModeUsage(
-                    provider_calls=usage.provider_calls + 1,
-                    cost_micro_usd=usage.cost_micro_usd + actual_cost_micro_usd,
-                )
-            reservation.settled = True
-            return settled_at
+                result = settled_at
+            else:
+                if reservation.period_generation == self._period_generation:
+                    delta = actual_cost_micro_usd - reservation.projected_cost_micro_usd
+                    self._add_spend_locked(reservation.mode, delta)
+                if provider_called:
+                    usage = self._mode_usage.get(reservation.mode, ModeUsage())
+                    self._mode_usage[reservation.mode] = ModeUsage(
+                        provider_calls=usage.provider_calls + 1,
+                        cost_micro_usd=usage.cost_micro_usd + actual_cost_micro_usd,
+                    )
+                reservation.settled = True
+                result = settled_at
+        self._notify_pending_day_closed()
+        return result
 
     def release(self, reservation: BudgetReservation, *, provider_called: bool = False) -> datetime:
         """Refund a reservation in full when no cost was reported."""
@@ -185,6 +208,7 @@ class DailyBudgetTracker:
         with self._lock:
             self._roll_period_locked(self._utc_today())
             self._check_caps_locked(mode, projected_cost_micro_usd)
+        self._notify_pending_day_closed()
 
     def record(self, mode: str, cost_micro_usd: int) -> None:
         """Record actual cost after a successful call."""
@@ -193,13 +217,14 @@ class DailyBudgetTracker:
         with self._lock:
             self._roll_period_locked(self._utc_today())
             self._add_spend_locked(mode, cost_micro_usd)
+        self._notify_pending_day_closed()
 
     def spent_micro_usd(self, mode: str | None = None) -> int:
         with self._lock:
             self._roll_period_locked(self._utc_today())
-            if mode is None:
-                return self._global_spend
-            return self._mode_spend.get(mode, 0)
+            amount = self._global_spend if mode is None else self._mode_spend.get(mode, 0)
+        self._notify_pending_day_closed()
+        return amount
 
     def daily_usage(self) -> DailyUsage:
         """Return settled adapter calls and reported costs for today's UTC completion day.
@@ -209,7 +234,9 @@ class DailyBudgetTracker:
         """
         with self._lock:
             self._roll_period_locked(self._utc_today())
-            return DailyUsage(day=self._period_start, by_mode=self._mode_usage.copy())
+            usage = DailyUsage(day=self._period_start, by_mode=self._mode_usage.copy())
+        self._notify_pending_day_closed()
+        return usage
 
     def remaining_micro_usd(self, mode: str | None = None) -> int:
         """Return current UTC day's global or tighter per-mode headroom."""
@@ -221,4 +248,6 @@ class DailyBudgetTracker:
                     remaining,
                     self.mode_caps_micro_usd[mode] - self._mode_spend.get(mode, 0),
                 )
-            return max(0, remaining)
+            headroom = max(0, remaining)
+        self._notify_pending_day_closed()
+        return headroom
