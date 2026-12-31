@@ -78,9 +78,14 @@ def _sanitize_untrusted_delimited_text(text: str) -> str:
     """Strip delimiter literals from learner- or source-derived prompt sections."""
     cleaned: list[str] = []
     for line in text.splitlines():
-        if line in _UNTRUSTED_SECTION_DELIMITERS:
+        stripped = line
+        # Repeat until stable: removing one literal can splice another together.
+        while any(delimiter in stripped for delimiter in _UNTRUSTED_SECTION_DELIMITERS):
+            for delimiter in _UNTRUSTED_SECTION_DELIMITERS:
+                stripped = stripped.replace(delimiter, "")
+        if stripped != line and not stripped.strip():
             continue
-        cleaned.append(line)
+        cleaned.append(stripped)
     return "\n".join(cleaned)
 
 

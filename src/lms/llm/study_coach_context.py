@@ -82,19 +82,17 @@ def _excerpt_for_reference(
 ) -> str | None:
     """Return an imported knowledge-node description tied to a public source reference."""
     target = prompt.target_node
-    if (
-        target.source_reference_id == reference.id
-        and target.provenance == "imported"
-        and target.description
-    ):
-        return target.description.strip()
+    if target.source_reference_id == reference.id and target.provenance == "imported":
+        excerpt = (target.description or "").strip()
+        if excerpt:
+            return excerpt
 
     goal_node_ids = {node.id for node in prompt.learning_goal.target_nodes}
     if not goal_node_ids:
         return None
 
-    node = session.scalars(
-        select(KnowledgeNode)
+    descriptions = session.scalars(
+        select(KnowledgeNode.description)
         .where(
             KnowledgeNode.id.in_(goal_node_ids),
             KnowledgeNode.source_reference_id == reference.id,
@@ -102,8 +100,9 @@ def _excerpt_for_reference(
             KnowledgeNode.description.is_not(None),
         )
         .order_by(KnowledgeNode.id)
-        .limit(1)
-    ).first()
-    if node is None or not node.description:
-        return None
-    return node.description.strip()
+    )
+    for description in descriptions:
+        excerpt = (description or "").strip()
+        if excerpt:
+            return excerpt
+    return None
