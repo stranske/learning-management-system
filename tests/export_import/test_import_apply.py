@@ -210,9 +210,14 @@ def test_default_export_round_trip_preserves_entity_ids(
     try:
         Base.metadata.create_all(engine)
         with Session(engine) as destination:
-            import_jsonl(destination, bundle, dry_run=True)
-            import_jsonl(destination, bundle, dry_run=False)
+            dry_summary = import_jsonl(destination, bundle, dry_run=True)
+            apply_summary = import_jsonl(destination, bundle, dry_run=False)
             destination.commit()
+            assert dry_summary.dry_run is True
+            assert apply_summary.dry_run is False
+            assert dry_summary.counts == apply_summary.counts
+            assert dry_summary.counts["User"] >= 1
+            assert dry_summary.counts["Learner"] >= 1
             assert destination.get(User, user_id) is not None
             assert destination.get(Learner, learner_id) is not None
     finally:
