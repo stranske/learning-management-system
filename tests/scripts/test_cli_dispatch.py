@@ -82,6 +82,26 @@ def test_a_command_without_its_subcommand_exits_nonzero(command, monkeypatch, ca
     assert f"{command} requires a subcommand" in capsys.readouterr().err
 
 
+def test_review_queue_mark_stale_rejects_non_positive_stale_after_days(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Invalid stale thresholds should fail during argument parsing, not inside the service."""
+    with pytest.raises(SystemExit) as excinfo:
+        _run(
+            monkeypatch,
+            "review-queue",
+            "mark-stale",
+            "--learner-id",
+            "L1",
+            "--stale-after-days",
+            "0",
+        )
+
+    assert excinfo.value.code == 2
+    assert "must be at least 1" in capsys.readouterr().err
+
+
 # ---------------------------------------------------------------------------------------------
 # `llm replay-eval`
 # ---------------------------------------------------------------------------------------------

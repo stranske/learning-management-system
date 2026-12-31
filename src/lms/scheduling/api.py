@@ -24,6 +24,8 @@ from lms.scheduling.repository import (
     list_review_queue_for_learner,
     list_review_schedules,
     list_scheduler_decisions,
+    re_engage_stale_review_queue_item,
+    retire_stale_review_queue_item,
 )
 from lms.scheduling.schemas import (
     OwnershipScope,
@@ -38,7 +40,12 @@ from lms.scheduling.schemas import (
     SchedulerDecisionRead,
     ScheduleState,
 )
-from lms.scheduling.service import DEFAULT_DAILY_CAP, SchedulerSettings, get_review_queue_overview
+from lms.scheduling.service import (
+    DEFAULT_DAILY_CAP,
+    SchedulerSettings,
+    classify_stale_review_queue_items,
+    get_review_queue_overview,
+)
 
 router = APIRouter(tags=["scheduling"])
 SessionDep = Annotated[Session, Depends(get_session)]
@@ -95,6 +102,8 @@ def list_review_queue_route(
     require_learner_ownership(session, user=current_user, settings=settings, learner_id=learner_id)
     configured_cap = _resolved_daily_cap(session, learner_id, daily_cap)
     if status == "pending":
+        classify_stale_review_queue_items(session, learner_id=learner_id)
+        session.commit()
         overview = get_review_queue_overview(
             session,
             learner_id=learner_id,
@@ -174,6 +183,86 @@ def complete_review_queue_item_route(
                 review_queue_item_id=review_queue_item_id,
                 actor_id=current_user.id,
             )
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        )
+    session.commit()
+    session.refresh(item)
+    node = session.get(KnowledgeNode, item.knowledge_node_id)
+    return _queue_item_read(item, node.ownership_scope if node is not None else None)
+
+
+@router.post(
+    "/review-queue/{review_queue_item_id}/re-engage",
+    response_model=ReviewQueueItemRead,
+)
+def re_engage_stale_review_queue_item_route(
+    review_queue_item_id: str,
+    session: SessionDep,
+    current_user: CurrentUserDep,
+    settings: SettingsDep,
+) -> ReviewQueueItemRead:
+    """Bring a stale queue item back into the active review loop."""
+    existing = session.get(ReviewQueueItem, review_queue_item_id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        )
+    require_learner_ownership(
+        session, user=current_user, settings=settings, learner_id=existing.learner_id
+    )
+    try:
+        item = re_engage_stale_review_queue_item(
+            session,
+            review_queue_item_id=review_queue_item_id,
+            actor_id=current_user.id,
+        )
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        )
+    session.commit()
+    session.refresh(item)
+    node = session.get(KnowledgeNode, item.knowledge_node_id)
+    return _queue_item_read(item, node.ownership_scope if node is not None else None)
+
+
+@router.post(
+    "/review-queue/{review_queue_item_id}/retire",
+    response_model=ReviewQueueItemRead,
+)
+def retire_stale_review_queue_item_route(
+    review_queue_item_id: str,
+    session: SessionDep,
+    current_user: CurrentUserDep,
+    settings: SettingsDep,
+) -> ReviewQueueItemRead:
+    """Retire a stale queue item without counting a successful review."""
+    existing = session.get(ReviewQueueItem, review_queue_item_id)
+    if existing is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        )
+    require_learner_ownership(
+        session, user=current_user, settings=settings, learner_id=existing.learner_id
+    )
+    try:
+        item = retire_stale_review_queue_item(
+            session,
+            review_queue_item_id=review_queue_item_id,
+            actor_id=current_user.id,
+        )
     except ValueError as exc:
         session.rollback()
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
