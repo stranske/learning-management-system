@@ -429,6 +429,8 @@ PERSISTED_RELATIONSHIP_KEYS = {
 
 # Privacy-preserving exports omit these columns unless include_pii="all" with confirm_all.
 # User.email, User.username, User.display_name, and Learner.display_name are PII.
+# Learner.review_pause_started_at and Learner.review_pause_until are exported as
+# ordinary timestamp columns so pause/vacation state survives portable backup.
 PII_FIELDS = {
     "User": {"email", "username", "display_name"},
     "Learner": {"display_name"},

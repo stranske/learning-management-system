@@ -77,6 +77,17 @@ class Learner(Base):
     daily_item_cap: Mapped[int] = mapped_column(
         default=25, server_default=text("25"), nullable=False
     )
+    # Active vacation/pause window. When both are set and ``decision_now`` is
+    # before ``review_pause_until``, due reviews stay frozen and new work
+    # scheduled in the window is treated as paused. Cleared on resume.
+    review_pause_started_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    review_pause_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,
