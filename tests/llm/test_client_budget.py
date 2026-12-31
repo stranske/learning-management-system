@@ -686,6 +686,7 @@ def test_persisted_usage_reports_prior_day_after_restart(
     from sqlalchemy import func, select
 
     _patch_usage_session_scope(monkeypatch, db_session)
+    caplog.set_level(logging.INFO)
     day_one = datetime(2026, 9, 20, 15, 30, tzinfo=UTC)
     now = [day_one]
     client = _persisted_fake_client(now=now)
@@ -694,12 +695,9 @@ def test_persisted_usage_reports_prior_day_after_restart(
     client.complete(mode="practice", prompt="day-one practice", trace_class="formative")
 
     now[0] = day_one + timedelta(days=1)
-    with caplog.at_level(logging.INFO, logger="lms.llm.usage"):
-        assert client.budget.spent_micro_usd() == 0
+    assert client.budget.spent_micro_usd() == 0
 
-    logged = [
-        record.message for record in caplog.records if record.message.startswith("llm-daily-usage")
-    ]
+    logged = [message for message in caplog.messages if message.startswith("llm-daily-usage")]
     reported_day = date(2026, 9, 20)
     by_mode = summarize_receipts_for_day(db_session, reported_day)
     expected = format_daily_summary_lines(reported_day, by_mode)

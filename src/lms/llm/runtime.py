@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from datetime import datetime
+from datetime import date, datetime
 
 from lms.llm.budgets import DailyBudgetTracker
 from lms.llm.client import LLMClient
 from lms.llm.config import LLMConfig
 from lms.llm.providers import ProviderAdapter
-from lms.llm.usage_accounting import log_closed_day_summary, make_settlement_recorder
+from lms.llm.usage_accounting import make_settlement_recorder
+
+
+def emit_previous_day_usage_summary(closed_day: date) -> None:
+    """Log persisted receipts for ``closed_day`` (resolved at call time for test stubs)."""
+    from lms.llm.usage_accounting import log_closed_day_summary
+
+    log_closed_day_summary(closed_day)
 
 
 def build_daily_budget_tracker(
@@ -22,12 +29,12 @@ def build_daily_budget_tracker(
         return DailyBudgetTracker(
             mode_caps_micro_usd=mode_caps_micro_usd,
             global_cap_micro_usd=global_cap_micro_usd,
-            on_previous_day_closed=log_closed_day_summary,
+            on_previous_day_closed=emit_previous_day_usage_summary,
         )
     return DailyBudgetTracker(
         mode_caps_micro_usd=mode_caps_micro_usd,
         global_cap_micro_usd=global_cap_micro_usd,
-        on_previous_day_closed=log_closed_day_summary,
+        on_previous_day_closed=emit_previous_day_usage_summary,
         _clock=_clock,
     )
 
