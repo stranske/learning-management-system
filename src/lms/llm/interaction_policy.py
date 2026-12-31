@@ -286,9 +286,9 @@ def build_policy_prompt(context: InteractionContext, decision: PolicyDecision) -
     if decision.source_constraints:
         locators = ", ".join(decision.source_constraints)
         lines.append(
-            "Citation requirement: when grounding claims in the sources, "
-            f"cite each required stable locator in your response: {locators}"
+            f"Citation requirement: Cite each required stable locator in your response: {locators}"
         )
+        lines.append("Avoid attributing claims to sources whose excerpts are unavailable.")
     lines.extend(
         [
             f"Policy behavior: {decision.behavior}",

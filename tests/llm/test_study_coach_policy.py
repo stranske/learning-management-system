@@ -505,8 +505,10 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     assert RETRIEVAL_QUESTION_BEGIN in provider_prompt
     assert PUBLIC_EXCERPT_SENTINEL in provider_prompt
     assert SOURCE_EXCERPTS_BEGIN in provider_prompt
-    assert "Citation requirement:" in provider_prompt
-    assert ids["stable_locator"] in provider_prompt
+    assert (
+        f"Citation requirement: Cite each required stable locator in your response: "
+        f"{ids['stable_locator']}" in provider_prompt
+    )
 
 
 def test_post_llm_sessions_unknown_authoring_withholds_question_but_keeps_public_excerpt(
@@ -590,8 +592,11 @@ def test_post_llm_sessions_local_only_sources_withhold_excerpt_and_imported_body
     assert RETRIEVAL_QUESTION_BEGIN in provider_prompt
     assert "LOCAL_ONLY_EXCERPT_MUST_NOT_LEAK_976" not in provider_prompt
     assert SOURCE_EXCERPTS_BEGIN not in provider_prompt
-    assert "Citation requirement:" in provider_prompt
-    assert ids["stable_locator"] in provider_prompt
+    assert (
+        f"Citation requirement: Cite each required stable locator in your response: "
+        f"{ids['stable_locator']}" in provider_prompt
+    )
+    assert "Avoid attributing claims to sources whose excerpts are unavailable." in provider_prompt
 
     with factory() as session:
         imported_ids = _seed_imported_local_only_prompt(session)
