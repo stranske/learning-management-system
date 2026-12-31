@@ -26,19 +26,16 @@ def _seed_legacy_prompt_at_revision_0036(connection) -> None:
     """
     now = utc_now().isoformat()
     connection.execute(
-        text(
-            """
+        text("""
             INSERT INTO users (id, email, username, display_name, is_local, created_at, updated_at)
             VALUES (
                 'user-legacy', NULL, 'legacy-learner', 'Learner', 1, :now, :now
             )
-            """
-        ),
+            """),
         {"now": now},
     )
     connection.execute(
-        text(
-            """
+        text("""
             INSERT INTO learners (
                 id, user_id, display_name, timezone, locale,
                 daily_minutes_target, daily_item_cap, created_at, updated_at
@@ -47,13 +44,11 @@ def _seed_legacy_prompt_at_revision_0036(connection) -> None:
                 'learner-1', 'user-legacy', 'Learner', 'UTC', 'en-US',
                 10, 25, :now, :now
             )
-            """
-        ),
+            """),
         {"now": now},
     )
     connection.execute(
-        text(
-            """
+        text("""
             INSERT INTO knowledge_nodes (
                 id, title, knowledge_type, ownership_scope, status, provenance,
                 created_at, updated_at
@@ -62,13 +57,11 @@ def _seed_legacy_prompt_at_revision_0036(connection) -> None:
                 'node-algebra', 'Algebra', 'procedural', 'personal', 'published', 'manual',
                 :now, :now
             )
-            """
-        ),
+            """),
         {"now": now},
     )
     connection.execute(
-        text(
-            """
+        text("""
             INSERT INTO learning_goals (
                 id, learner_id, title, knowledge_type, status, ownership_scope,
                 created_at, updated_at
@@ -77,13 +70,11 @@ def _seed_legacy_prompt_at_revision_0036(connection) -> None:
                 'goal-algebra', 'learner-1', 'Explain algebra', 'procedural', 'active',
                 'personal', :now, :now
             )
-            """
-        ),
+            """),
         {"now": now},
     )
     connection.execute(
-        text(
-            """
+        text("""
             INSERT INTO prompts (
                 id, target_node_id, learning_goal_id, knowledge_type,
                 intended_cognitive_action, demand_level, expected_answer_form,
@@ -96,22 +87,19 @@ def _seed_legacy_prompt_at_revision_0036(connection) -> None:
                 'published', 'human-authored', 'author-1', 'reviewer-1',
                 :now, :now, :now
             )
-            """
-        ),
+            """),
         {"now": now},
     )
     for number in (1, 2):
         connection.execute(
-            text(
-                """
+            text("""
                 INSERT INTO prompt_versions (
                     id, prompt_id, version_number, body, created_by, created_at
                 )
                 VALUES (
                     :version_id, 'prompt-1', :version_number, :body, 'author-1', :now
                 )
-                """
-            ),
+                """),
             {
                 "version_id": f"version-{number}",
                 "version_number": number,
