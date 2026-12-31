@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lms.graphs.models import KnowledgeNode
-from lms.prompts.models import Prompt
+from lms.prompts.models import AUTHORING_METHODS, Prompt
 from lms.sources.models import SOURCE_VISIBILITIES, SourceReference
 
 _IMPORTED_EXCERPT_PROVENANCES = frozenset({"imported", "llm-proposed"})
@@ -39,12 +39,13 @@ def resolve_study_coach_prompt_context(
                 f"unknown source visibility: {reference.source_visibility!r}"
             )
 
-    question_body = _latest_prompt_body(prompt)
-    withhold_question = (
-        prompt.authoring_method in _SOURCE_DERIVED_AUTHORING
-        and _requires_source_redaction(prompt.source_references)
-    )
-    retrieval_question = None if withhold_question else question_body
+    authoring_method = prompt.authoring_method
+    retrieval_question = None
+    if authoring_method == "human-authored" or (
+        authoring_method in _SOURCE_DERIVED_AUTHORING
+        and not _requires_source_redaction(prompt.source_references)
+    ):
+        retrieval_question = _latest_prompt_body(prompt)
 
     passages: list[tuple[str, str]] = []
     for reference in sorted(prompt.source_references, key=lambda item: item.stable_locator):
@@ -56,7 +57,7 @@ def resolve_study_coach_prompt_context(
 
     return ResolvedStudyCoachPrompt(
         retrieval_question=retrieval_question,
-        authoring_method=prompt.authoring_method,
+        authoring_method=authoring_method if authoring_method in AUTHORING_METHODS else None,
         source_passages=tuple(passages),
     )
 

@@ -509,6 +509,54 @@ def test_post_llm_sessions_provider_input_includes_grounded_prompt_context(
     assert ids["stable_locator"] in provider_prompt
 
 
+def test_post_llm_sessions_unknown_authoring_withholds_question_but_keeps_public_excerpt(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    from lms.llm import api as llm_api
+    from lms.prompts.models import Prompt
+    from tests.llm.test_client_routing import _recording_client
+
+    client, factory = api_client
+    with factory() as session:
+        ids = _seed_public_grounded_prompt(session)
+    get_prompt = llm_api.get_prompt
+
+    def load_prompt_with_unknown_authoring(session: Session, prompt_id: str) -> Prompt:
+        prompt = get_prompt(session, prompt_id)
+        assert prompt is not None
+        # Simulate a value outside the model's enum without changing the database row.
+        set_committed_value(prompt, "authoring_method", "unrecognized-authoring")
+        return prompt
+
+    captured: list[str] = []
+    recording, _, _ = _recording_client(
+        default_provider="fake",
+        responder=lambda _provider, _model, prompt: captured.append(prompt) or "coach reply",
+    )
+    monkeypatch.setattr(llm_api, "get_prompt", load_prompt_with_unknown_authoring)
+    monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
+
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": ids["learner_id"],
+            "mode": "study-coach",
+            "prompt_id": ids["prompt_id"],
+            "user_message": "Help me study.",
+        },
+    )
+    assert response.status_code == 200
+    provider_prompt = captured[0]
+    assert PUBLIC_QUESTION_SENTINEL not in provider_prompt
+    assert "unrecognized-authoring" not in provider_prompt
+    assert PUBLIC_EXCERPT_SENTINEL in provider_prompt
+    assert "Citation requirement:" in provider_prompt
+    assert ids["stable_locator"] in provider_prompt
+
+
 def test_post_llm_sessions_local_only_sources_withhold_excerpt_and_imported_body(
     api_client: tuple[TestClient, sessionmaker[Session]],
     monkeypatch: pytest.MonkeyPatch,
