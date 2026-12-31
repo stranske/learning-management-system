@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +12,7 @@ from tests.knowledge_nodes import add_knowledge_nodes
 from lms.auth.models import utc_now
 from lms.learners.models import Learner
 from lms.scheduling.models import ReviewQueueItem
+from lms.scheduling.repository import complete_review_queue_item
 from lms.scheduling.service import DEFAULT_DAILY_CAP
 from lms.ui.attempts import _next_review_block
 
@@ -267,3 +268,60 @@ def test_next_review_block_falls_back_to_default_cap_for_missing_learner(
         )
 
     assert f"showing up to {DEFAULT_DAILY_CAP} today" in block
+
+
+def test_review_surface_stops_offering_items_after_daily_completions(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Review and learner home show no further due items after the saved cap is met."""
+    client, session_factory = api_client
+    fixed_now = datetime(2026, 6, 3, 14, 0, 0, tzinfo=utc_now().tzinfo)
+    item_ids: list[str] = []
+    with session_factory() as session:
+        learner = session.get(Learner, "learner-1")
+        if learner is None:
+            learner = Learner(id="learner-1", user_id="user-1", display_name="Test Learner")
+            session.add(learner)
+        learner.daily_item_cap = 3
+        for index in range(5):
+            item = ReviewQueueItem(
+                learner_id="learner-1",
+                knowledge_node_id=f"cap-node-{index}",
+                reason_code="due-review",
+                reason_explanation=f"Review {index}",
+                due_at=fixed_now - timedelta(minutes=index),
+                priority=0.4 + index * 0.01,
+                decision_log={"rule": "test"},
+            )
+            session.add(item)
+            session.flush()
+            item_ids.append(item.id)
+        add_knowledge_nodes(session, *(f"cap-node-{index}" for index in range(5)))
+        session.commit()
+
+    monkeypatch.setattr("lms.auth.models.utc_now", lambda: fixed_now)
+    monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: fixed_now)
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: fixed_now)
+
+    for item_id in item_ids[:3]:
+        with session_factory() as session:
+            complete_review_queue_item(session, review_queue_item_id=item_id, actor_id="user-1")
+            session.commit()
+
+    review_response = client.get("/app/learner/reviews?learner_id=learner-1")
+    assert review_response.status_code == 200
+    review_html = review_response.text
+    assert "Returned: <strong>0</strong>" in review_html
+    assert "Daily cap: <strong>3</strong>" in review_html
+    assert "Backlog: <strong>2</strong>" in review_html
+    primary_queue = review_html.split('<h2 id="queue-heading">', 1)[1].split("</ul>", 1)[0]
+    assert "<li class='queue-item'>" not in primary_queue
+
+    home_response = client.get("/app/learner?learner_id=learner-1")
+    assert home_response.status_code == 200
+    assert "No reviews due" in home_response.text
+
+    with session_factory() as session:
+        block = _next_review_block(session, learner_id="learner-1", ownership_scope="personal")
+    assert "next-review empty" in block

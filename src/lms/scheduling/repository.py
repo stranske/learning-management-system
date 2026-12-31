@@ -126,6 +126,47 @@ def count_review_queue_for_learner(
     return int(session.scalar(statement) or 0)
 
 
+def count_review_completions_for_scope_on_local_day(
+    session: Session,
+    *,
+    learner_id: str,
+    scope: OwnershipScope,
+    day_start_utc: datetime,
+    day_end_utc: datetime,
+) -> int:
+    """Count review-queue completion events for one scope within a local-day window."""
+    _require_ownership_scope(scope)
+    statement = (
+        select(ReviewQueueItem)
+        .join(KnowledgeNode, KnowledgeNode.id == ReviewQueueItem.knowledge_node_id)
+        .where(
+            ReviewQueueItem.learner_id == learner_id,
+            ReviewQueueItem.status == "completed",
+            ReviewQueueItem.reason_code.in_(("due-review", "new-learning")),
+            KnowledgeNode.ownership_scope == scope,
+        )
+    )
+    total = 0
+    for item in session.scalars(statement):
+        log = item.decision_log or {}
+        events = log.get("events")
+        if not isinstance(events, list):
+            continue
+        for event in events:
+            if not isinstance(event, dict) or event.get("rule") != "review-queue-complete":
+                continue
+            completed_at_raw = event.get("at")
+            if not isinstance(completed_at_raw, str):
+                continue
+            completed_at = datetime.fromisoformat(completed_at_raw)
+            if completed_at.tzinfo is None:
+                completed_at = completed_at.replace(tzinfo=day_start_utc.tzinfo)
+            if day_start_utc <= completed_at < day_end_utc:
+                total += 1
+                break
+    return total
+
+
 def complete_review_queue_item(
     session: Session,
     *,

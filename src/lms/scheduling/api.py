@@ -12,6 +12,7 @@ from lms.auth.models import User
 from lms.db.session import get_session
 from lms.graphs.models import KnowledgeNode
 from lms.learners.identity import require_learner_ownership, resolve_learner_id
+from lms.learners.models import Learner
 from lms.scheduling.models import ReviewQueueItem
 from lms.scheduling.repository import (
     clear_remediation_queue_item,
@@ -48,6 +49,14 @@ OwnershipScopeQuery = Annotated[
 ]
 
 
+def _resolved_daily_cap(session: Session, learner_id: str, daily_cap: int | None) -> int:
+    """Use the query override when provided, otherwise the learner's saved cap."""
+    if daily_cap is not None:
+        return daily_cap
+    learner = session.get(Learner, learner_id)
+    return learner.daily_item_cap if learner is not None else DEFAULT_DAILY_CAP
+
+
 def _queue_item_read(item: ReviewQueueItem, ownership_scope: str | None) -> ReviewQueueItemRead:
     """Serialize a queue item tagged with the scope its node was filtered by."""
     data = {
@@ -73,23 +82,25 @@ def list_review_queue_route(
     ] = "pending",
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     daily_cap: Annotated[
-        int,
+        int | None,
         Query(
             ge=1,
             le=100,
-            description="Maximum pending items to return for today's review load.",
+            description="Override today's configured review cap; defaults to the learner setting.",
         ),
-    ] = DEFAULT_DAILY_CAP,
+    ] = None,
     ownership_scope: OwnershipScopeQuery = "personal",
 ) -> ReviewQueueResponse:
     """Return review queue items with reason codes, explanations, and backlog context."""
     require_learner_ownership(session, user=current_user, settings=settings, learner_id=learner_id)
+    configured_cap = _resolved_daily_cap(session, learner_id, daily_cap)
     if status == "pending":
         overview = get_review_queue_overview(
             session,
             learner_id=learner_id,
             scope=ownership_scope,
-            settings=SchedulerSettings(daily_cap=min(daily_cap, limit)),
+            settings=SchedulerSettings(daily_cap=configured_cap),
+            page_limit=limit,
         )
         items = [_queue_item_read(item, ownership_scope) for item in overview.items]
         return ReviewQueueResponse(
@@ -119,7 +130,7 @@ def list_review_queue_route(
     return ReviewQueueResponse(
         learner_id=learner_id,
         ownership_scope=ownership_scope,
-        daily_cap=min(daily_cap, limit),
+        daily_cap=configured_cap,
         backlog_total=backlog_total,
         returned_count=len(items),
         backlog_note=(
