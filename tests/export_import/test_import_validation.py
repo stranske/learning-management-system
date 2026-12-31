@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from lms.auth.models import User
 from lms.export_import import SCHEMA_VERSION, ExportImportError, import_jsonl
+from lms.graphs.models import KnowledgeNode
 
 
 def _write(tmp_path: Path, *lines: str) -> Path:
@@ -234,6 +235,80 @@ def test_applying_writes_the_records(db_session: Session, tmp_path: Path):
     assert summary.dry_run is False
     assert summary.counts == {"User": 1}
     assert db_session.get(User, "user-1") is not None
+
+
+def test_titleless_knowledge_node_is_rejected_on_dry_run(db_session: Session, tmp_path: Path):
+    node_id = "node-missing-title"
+    line = json.dumps(
+        {
+            "type": "KnowledgeNode",
+            "schema_version": SCHEMA_VERSION,
+            "record": {
+                "id": node_id,
+                "knowledge_type": "conceptual",
+                "ownership_scope": "personal",
+            },
+        }
+    )
+
+    with pytest.raises(
+        ExportImportError,
+        match=f"KnowledgeNode:{node_id} missing required field title",
+    ):
+        import_jsonl(db_session, _write(tmp_path, line), dry_run=True)
+
+    assert db_session.get(KnowledgeNode, node_id) is None
+
+
+_TITLE_ABSENT = object()
+
+
+def test_titleless_knowledge_node_is_rejected_on_apply(db_session: Session, tmp_path: Path):
+    node_id = "node-missing-title-apply"
+    line = json.dumps(
+        {
+            "type": "KnowledgeNode",
+            "schema_version": SCHEMA_VERSION,
+            "record": {
+                "id": node_id,
+                "knowledge_type": "conceptual",
+                "ownership_scope": "personal",
+            },
+        }
+    )
+
+    with pytest.raises(
+        ExportImportError,
+        match=f"KnowledgeNode:{node_id} missing required field title",
+    ):
+        import_jsonl(db_session, _write(tmp_path, line), dry_run=False)
+
+    assert db_session.get(KnowledgeNode, node_id) is None
+
+
+@pytest.mark.parametrize(
+    "title_value",
+    [pytest.param(None, id="null"), pytest.param(_TITLE_ABSENT, id="absent")],
+)
+def test_required_field_rejects_absent_and_explicit_null(
+    db_session: Session, tmp_path: Path, title_value: object
+):
+    """Explicit JSON null must fail the same way as omitting the column."""
+    node_id = "node-null-title"
+    record: dict[str, object] = {
+        "id": node_id,
+        "knowledge_type": "conceptual",
+        "ownership_scope": "personal",
+    }
+    if title_value is not _TITLE_ABSENT:
+        record["title"] = title_value
+    line = json.dumps({"type": "KnowledgeNode", "schema_version": SCHEMA_VERSION, "record": record})
+
+    with pytest.raises(
+        ExportImportError,
+        match=f"KnowledgeNode:{node_id} missing required field title",
+    ):
+        import_jsonl(db_session, _write(tmp_path, line), dry_run=True)
 
 
 def test_a_file_that_fails_validation_writes_nothing(db_session: Session, tmp_path: Path):
