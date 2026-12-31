@@ -210,6 +210,124 @@ def complete_review_queue_item(
     return item
 
 
+def _linked_review_schedules(
+    session: Session, *, review_queue_item_id: str
+) -> list[ReviewSchedule]:
+    return list(
+        session.scalars(
+            select(ReviewSchedule).where(
+                ReviewSchedule.review_queue_item_id == review_queue_item_id
+            )
+        )
+    )
+
+
+def _append_queue_decision_event(item: ReviewQueueItem, event: dict[str, Any]) -> None:
+    log = dict(item.decision_log or {})
+    events = list(log.get("events", []))
+    events.append(event)
+    log["events"] = events
+    item.decision_log = log
+
+
+def _has_decision_rule(item: ReviewQueueItem, rule: str) -> bool:
+    events = (item.decision_log or {}).get("events", [])
+    return any(isinstance(event, dict) and event.get("rule") == rule for event in events)
+
+
+def re_engage_stale_review_queue_item(
+    session: Session,
+    *,
+    review_queue_item_id: str,
+    actor_id: str,
+) -> ReviewQueueItem | None:
+    """Restore a stale queue item so the learner can work it again."""
+    item = session.get(ReviewQueueItem, review_queue_item_id)
+    if item is None:
+        return None
+    if item.status != "pending":
+        return item
+    if item.reason_code != "stale":
+        if _has_decision_rule(item, "stale-re-engage"):
+            return item
+        raise ValueError("only stale queue items can be re-engaged")
+
+    restored_reason = "new-learning"
+    log = dict(item.decision_log or {})
+    for event in reversed(log.get("events", [])):
+        if isinstance(event, dict) and event.get("rule") == "mark-stale":
+            candidate = event.get("original_reason_code")
+            if isinstance(candidate, str) and candidate in {
+                "new-learning",
+                "due-review",
+                "overdue",
+            }:
+                restored_reason = candidate
+            break
+
+    decision_now = utc_now()
+    item.reason_code = restored_reason
+    item.reason_explanation = (
+        "Re-engaged after a stale period. Pick it up when you are ready instead of "
+        "forcing catch-up."
+    )
+    item.due_at = decision_now
+    item.priority = max(item.priority, 0.5)
+    item.updated_at = decision_now
+    _append_queue_decision_event(
+        item,
+        {
+            "rule": "stale-re-engage",
+            "at": decision_now.isoformat(),
+            "actor_id": actor_id,
+            "restored_reason_code": restored_reason,
+        },
+    )
+    for schedule in _linked_review_schedules(session, review_queue_item_id=item.id):
+        schedule.schedule_state = "scheduled"
+        schedule.reason_code = restored_reason
+        schedule.due_at = decision_now
+        schedule.updated_at = decision_now
+    session.flush()
+    return item
+
+
+def retire_stale_review_queue_item(
+    session: Session,
+    *,
+    review_queue_item_id: str,
+    actor_id: str,
+) -> ReviewQueueItem | None:
+    """Retire a stale item without recording a successful review."""
+    item = session.get(ReviewQueueItem, review_queue_item_id)
+    if item is None:
+        return None
+    if item.status == "skipped":
+        return item
+    if item.reason_code != "stale":
+        if item.status == "pending" and _has_decision_rule(item, "stale-re-engage"):
+            return item
+        raise ValueError("only stale queue items can be retired")
+
+    decision_now = utc_now()
+    _append_queue_decision_event(
+        item,
+        {
+            "rule": "stale-retired",
+            "at": decision_now.isoformat(),
+            "actor_id": actor_id,
+            "previous_status": item.status,
+        },
+    )
+    item.status = "skipped"
+    item.updated_at = decision_now
+    for schedule in _linked_review_schedules(session, review_queue_item_id=item.id):
+        schedule.schedule_state = "skipped"
+        schedule.updated_at = decision_now
+    session.flush()
+    return item
+
+
 def clear_remediation_queue_item(
     session: Session,
     *,
