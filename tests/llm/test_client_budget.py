@@ -686,7 +686,7 @@ def test_persisted_usage_reports_prior_day_after_restart(
     from sqlalchemy import func, select
 
     _patch_usage_session_scope(monkeypatch, db_session)
-    caplog.set_level(logging.INFO)
+    caplog.set_level(logging.INFO, logger="lms.llm.usage")
     day_one = datetime(2026, 9, 20, 15, 30, tzinfo=UTC)
     now = [day_one]
     client = _persisted_fake_client(now=now)
