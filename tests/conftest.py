@@ -66,7 +66,7 @@ def _stub_llm_usage_postgres_persistence(
     monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
 ) -> None:
     """Keep usage receipt I/O off the runtime Postgres URL in unit/API tests."""
-    if request.node.get_closest_marker("llm_usage_persistence"):
+    if "llm_usage_persistence" in request.keywords:
         return
 
     from lms.llm import usage_accounting

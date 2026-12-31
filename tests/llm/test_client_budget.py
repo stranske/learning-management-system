@@ -695,9 +695,14 @@ def test_persisted_usage_reports_prior_day_after_restart(
     client.complete(mode="practice", prompt="day-one practice", trace_class="formative")
 
     now[0] = day_one + timedelta(days=1)
-    assert client.budget.spent_micro_usd() == 0
+    with caplog.at_level(logging.INFO, logger="lms.llm.usage"):
+        assert client.budget.spent_micro_usd() == 0
 
-    logged = [message for message in caplog.messages if message.startswith("llm-daily-usage")]
+    logged = [
+        record.message
+        for record in caplog.records
+        if record.name == "lms.llm.usage" and record.message.startswith("llm-daily-usage")
+    ]
     reported_day = date(2026, 9, 20)
     by_mode = summarize_receipts_for_day(db_session, reported_day)
     expected = format_daily_summary_lines(reported_day, by_mode)
