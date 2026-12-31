@@ -849,26 +849,90 @@ def test_review_pause_route_persists_window_and_freezes_items(
 
 def test_deployed_review_pause_rejects_foreign_learner(
     deployed_scheduling_api_client: tuple[TestClient, sessionmaker[Session], User],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Deployed mode refuses pause/resume for another user's learner."""
+    """Deployed mode refuses pause/resume for another user's learner without side effects."""
     client, session_factory, current_user = deployed_scheduling_api_client
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    victim_pause_until = fixed_now + timedelta(days=7)
+    attacker_pause_until = fixed_now + timedelta(days=14)
     other_user = User(id="user-foreign-pause", username="foreign", display_name="Foreign")
-    pause_until = (utc_now() + timedelta(days=3)).isoformat()
     with session_factory() as session:
         session.add(other_user)
         session.add(
-            Learner(id="learner-foreign-pause", user_id=other_user.id, display_name="Foreign")
+            Learner(
+                id="learner-foreign-pause",
+                user_id=other_user.id,
+                display_name="Foreign",
+                review_pause_started_at=fixed_now,
+                review_pause_until=victim_pause_until,
+            )
+        )
+        victim_node = create_knowledge_node(
+            session,
+            title="Victim paused node",
+            knowledge_type="conceptual",
+            scope="personal",
+            actor_id=other_user.id,
+            status="published",
+        )
+        create_review_queue_item(
+            session,
+            learner_id="learner-foreign-pause",
+            knowledge_node_id=victim_node.id,
+            reason_code="due-review",
+            reason_explanation="Frozen while victim is away.",
+            due_at=victim_pause_until,
+            decision_log={"rule": "test"},
         )
         session.commit()
 
+    with session_factory() as session:
+        session.add(
+            Learner(id="learner-owned-pause", user_id=current_user.id, display_name="Owned pause")
+        )
+        owned_node = create_knowledge_node(
+            session,
+            title="Owned due node",
+            knowledge_type="conceptual",
+            scope="personal",
+            actor_id=current_user.id,
+            status="published",
+        )
+        owned_item = create_review_queue_item(
+            session,
+            learner_id="learner-owned-pause",
+            knowledge_node_id=owned_node.id,
+            reason_code="due-review",
+            reason_explanation="Due while neighbor is paused.",
+            due_at=fixed_now - timedelta(hours=1),
+            decision_log={"rule": "test"},
+        )
+        session.commit()
+        owned_item_id = owned_item.id
+
+    monkeypatch.setattr(scheduling_service, "utc_now", lambda: fixed_now)
     pause = client.post(
         "/learners/learner-foreign-pause/review-pause",
-        json={"pause_until": pause_until},
+        json={"pause_until": attacker_pause_until.isoformat()},
     )
     assert pause.status_code == 404
 
     resume = client.post("/learners/learner-foreign-pause/review-resume")
     assert resume.status_code == 404
+
+    with session_factory() as session:
+        victim = session.get(Learner, "learner-foreign-pause")
+        assert victim is not None
+        assert _aware(victim.review_pause_started_at) == fixed_now
+        assert _aware(victim.review_pause_until) == victim_pause_until
+
+    owned = client.get("/learners/learner-owned-pause/review-queue", params={"daily_cap": 5})
+    assert owned.status_code == 200, owned.text
+    owned_payload = owned.json()
+    assert owned_payload["items"][0]["id"] == owned_item_id
+    assert owned_payload["backlog_total"] >= 1
+    assert "review pause is active" not in owned_payload["backlog_note"]
 
 
 def test_review_resume_route_clears_window_and_ramps_backlog(

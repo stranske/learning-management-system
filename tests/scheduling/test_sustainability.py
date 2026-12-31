@@ -175,6 +175,58 @@ def test_pause_queue_survives_export_import_round_trip(tmp_path: Path, db_sessio
     assert "review pause is active" in overview.backlog_note
 
 
+def test_pause_on_one_learner_leaves_another_learners_queue_actionable(
+    db_session: Session,
+) -> None:
+    """An active pause on learner A does not hide due work for learner B."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    db_session.add(User(id="user-a", username="pause-a", display_name="Learner A"))
+    db_session.add(User(id="user-b", username="pause-b", display_name="Learner B"))
+    db_session.add_all(
+        [
+            Learner(id="learner-pause-a", user_id="user-a", display_name="Paused learner"),
+            Learner(id="learner-pause-b", user_id="user-b", display_name="Active learner"),
+        ]
+    )
+    seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-a",
+        knowledge_node_id="node-a",
+        now=fixed_now - timedelta(days=1),
+    )
+    seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-b",
+        knowledge_node_id="node-b",
+        now=fixed_now - timedelta(days=1),
+    )
+    start_learner_review_pause(
+        db_session,
+        learner_id="learner-pause-a",
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    db_session.commit()
+
+    paused_overview = _personal_overview(
+        db_session,
+        learner_id="learner-pause-a",
+        now=fixed_now + timedelta(hours=1),
+    )
+    active_overview = _personal_overview(
+        db_session,
+        learner_id="learner-pause-b",
+        now=fixed_now + timedelta(hours=1),
+        settings=SchedulerSettings(daily_cap=5),
+    )
+
+    assert paused_overview.items == []
+    assert "review pause is active" in paused_overview.backlog_note
+    assert len(active_overview.items) == 1
+    assert "review pause is active" not in active_overview.backlog_note
+
+
 def test_pause_freezes_due_times_and_resume_ramps_items(db_session: Session) -> None:
     """Pause mode defers due items and resume ramp spreads the backlog."""
     fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
