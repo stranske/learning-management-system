@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from sqlalchemy import Column, Integer, MetaData, String, Table
+
+from lms.audit.models import AuditLog
 from lms.auth.models import User
 from lms.export_import import (
     REQUIRED_IMPORT_FIELDS_BY_TYPE,
@@ -21,6 +24,19 @@ def test_knowledge_node_table_requires_title_not_defaulted_columns() -> None:
     assert "status" not in required
     assert "provenance" not in required
     assert "created_at" not in required
+
+
+def test_table_requires_primary_keys_without_generation() -> None:
+    class AssignedKeys:
+        __table__ = Table(
+            "assigned_keys",
+            MetaData(),
+            Column("string_id", String, primary_key=True),
+            Column("integer_id", Integer, primary_key=True),
+        )
+
+    assert _table_required_import_fields(AssignedKeys) == {"string_id", "integer_id"}
+    assert "id" not in _table_required_import_fields(AuditLog)
 
 
 def test_pii_identity_fields_optional_at_validate_import_time() -> None:
