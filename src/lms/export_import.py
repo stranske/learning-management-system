@@ -763,6 +763,7 @@ def _validate_entry_shape(entry: Any, *, line_number: int) -> None:
 
 
 def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> None:
+    # Reject malformed records before any lookup can autoflush pending session changes.
     seen: dict[str, set[Any]] = {record_type: set() for record_type in MODEL_BY_TYPE}
     for entry in entries:
         record_type = entry["type"]
@@ -771,6 +772,13 @@ def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> Non
         if record_id in seen[record_type]:
             raise ExportImportError(f"duplicate import record {record_type}:{record_id}")
         seen[record_type].add(record_id)
+        for field in _required_import_fields(record_type, record):
+            if field not in record or record[field] is None:
+                raise ExportImportError(f"{record_type}:{record_id} missing required field {field}")
+
+    for entry in entries:
+        record_type = entry["type"]
+        record_id = entry["record"]["id"]
         model = MODEL_BY_TYPE[record_type]
         if session.get(model, record_id) is not None:
             raise ExportImportError(f"{record_type}:{record_id} already exists")
@@ -780,10 +788,6 @@ def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> Non
     for entry in entries:
         record_type = entry["type"]
         record = entry["record"]
-        record_id = record["id"]
-        for field in _required_import_fields(record_type, record):
-            if field not in record or record[field] is None:
-                raise ExportImportError(f"{record_type}:{record_id} missing required field {field}")
         if record_type == "ReviewCardState":
             subject_type = record.get("subject_type", "knowledge_node")
             if subject_type not in ("knowledge_node", "maintenance_item"):

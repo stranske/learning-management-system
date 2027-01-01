@@ -297,6 +297,14 @@ def test_required_field_rejects_absent_and_explicit_null(
     db_session.commit()
     nodes = select(KnowledgeNode.id, KnowledgeNode.title).order_by(KnowledgeNode.id)
     original_rows = db_session.execute(nodes).all()
+    db_session.autoflush = True
+    pending_node = KnowledgeNode(
+        id="node-pending",
+        title="Pending node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    db_session.add(pending_node)
 
     node_id = "node-missing-title"
     record: dict[str, object] = {
@@ -315,7 +323,8 @@ def test_required_field_rejects_absent_and_explicit_null(
     ):
         import_jsonl(db_session, path, dry_run=dry_run)
 
-    assert db_session.execute(nodes).all() == original_rows
+    assert pending_node in db_session.new
+    assert db_session.connection().execute(nodes).all() == original_rows
 
 
 @pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "apply"])
