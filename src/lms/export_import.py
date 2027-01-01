@@ -161,6 +161,46 @@ def _has_integer_primary_key(model: type[Any]) -> bool:
     return _column_python_type(columns[0]) is int
 
 
+def _column_has_import_default(column: Column[Any]) -> bool:
+    """Return True when SQLAlchemy would populate the column without import data."""
+    return column.default is not None or column.server_default is not None
+
+
+def _table_required_import_fields(model: type[Any]) -> frozenset[str]:
+    """Columns an import must supply: NOT NULL, no defaults, not autoincrement PK."""
+    table = model.__table__
+    autoincrement_column = table.autoincrement_column
+    required: set[str] = set()
+    for column in table.columns:
+        if column.nullable:
+            continue
+        if _column_has_import_default(column):
+            continue
+        if column is autoincrement_column:
+            continue
+        required.add(column.key)
+    return frozenset(required)
+
+
+REQUIRED_IMPORT_FIELDS_BY_TYPE = {
+    record_type: _table_required_import_fields(model)
+    for record_type, model in MODEL_BY_TYPE.items()
+}
+
+# ``_apply_pii_import_defaults`` fills these when redacted exports omit identity fields.
+PII_IMPORT_OPTIONAL_FIELDS: dict[str, frozenset[str]] = {
+    "User": frozenset({"username", "display_name"}),
+    "Learner": frozenset({"display_name"}),
+}
+
+
+def _required_import_fields(record_type: str, record: dict[str, Any]) -> frozenset[str]:
+    """Allow omission of identity fields that receive privacy-preserving import defaults."""
+    fields = REQUIRED_IMPORT_FIELDS_BY_TYPE[record_type]
+    optional = PII_IMPORT_OPTIONAL_FIELDS.get(record_type, frozenset())
+    return fields - optional.difference(record)
+
+
 # Almost every entity is keyed by a UUID string, but the audit log uses an
 # autoincrementing integer, so ``record.id`` validation is keyed by model
 # rather than assuming ``str`` for every type.
@@ -723,6 +763,7 @@ def _validate_entry_shape(entry: Any, *, line_number: int) -> None:
 
 
 def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> None:
+    # Reject malformed records before any lookup can autoflush pending session changes.
     seen: dict[str, set[Any]] = {record_type: set() for record_type in MODEL_BY_TYPE}
     for entry in entries:
         record_type = entry["type"]
@@ -731,6 +772,13 @@ def _validate_import(session: Session, entries: Sequence[dict[str, Any]]) -> Non
         if record_id in seen[record_type]:
             raise ExportImportError(f"duplicate import record {record_type}:{record_id}")
         seen[record_type].add(record_id)
+        for field in _required_import_fields(record_type, record):
+            if field not in record or record[field] is None:
+                raise ExportImportError(f"{record_type}:{record_id} missing required field {field}")
+
+    for entry in entries:
+        record_type = entry["type"]
+        record_id = entry["record"]["id"]
         model = MODEL_BY_TYPE[record_type]
         if session.get(model, record_id) is not None:
             raise ExportImportError(f"{record_type}:{record_id} already exists")

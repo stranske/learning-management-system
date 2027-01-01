@@ -10,7 +10,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from lms.auth.models import User
-from lms.export_import import export_jsonl, import_jsonl
+from lms.export_import import SCHEMA_VERSION, export_jsonl, import_jsonl
+from lms.graphs.models import KnowledgeNode
 from lms.learners.models import Learner
 from lms.prompts.models import Prompt, PromptVersion, PromptVersionSourceSnapshot
 
@@ -95,6 +96,140 @@ def test_apply_accepts_user_without_withheld_pii_fields(
     assert user.username.startswith("imported-")
     assert user.display_name == "Imported user"
     assert learner.display_name == "Imported learner"
+
+
+def test_dry_run_accepts_privacy_preserving_user_without_pii_names(
+    tmp_path: Path, db_session: Session
+) -> None:
+    path = tmp_path / "privacy-preserving-user-dry-run.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "type": "User",
+                "schema_version": 1,
+                "record": {"id": "user-1", "is_local": True},
+            },
+            {
+                "type": "Learner",
+                "schema_version": 1,
+                "record": {
+                    "id": "learner-1",
+                    "user_id": "user-1",
+                    "timezone": "UTC",
+                    "locale": "en-US",
+                },
+            },
+        ],
+    )
+
+    summary = import_jsonl(db_session, path, dry_run=True)
+
+    assert summary.counts == {"User": 1, "Learner": 1}
+
+
+def test_apply_accepts_knowledge_node_with_database_defaults_omitted(
+    tmp_path: Path, db_session: Session
+) -> None:
+    node_id = "node-defaulted-columns"
+    path = tmp_path / "knowledge-node-defaults.jsonl"
+    _write_jsonl(
+        path,
+        [
+            {
+                "type": "KnowledgeNode",
+                "schema_version": SCHEMA_VERSION,
+                "record": {
+                    "id": node_id,
+                    "title": "Defaults omitted",
+                    "knowledge_type": "conceptual",
+                    "ownership_scope": "personal",
+                },
+            }
+        ],
+    )
+
+    dry_run = import_jsonl(db_session, path, dry_run=True)
+    summary = import_jsonl(db_session, path, dry_run=False)
+    db_session.commit()
+
+    assert dry_run.counts == {"KnowledgeNode": 1}
+    assert summary.counts == {"KnowledgeNode": 1}
+    node = db_session.get(KnowledgeNode, node_id)
+    assert node is not None
+    assert node.status == "draft"
+    assert node.provenance == "manual"
+
+
+@pytest.mark.parametrize("omit_node_status", [False, True], ids=["as_exported", "omitted_default"])
+def test_default_export_round_trip_preserves_entity_ids(
+    tmp_path: Path, db_session: Session, omit_node_status: bool
+) -> None:
+    from sqlalchemy import create_engine
+
+    from lms.db.base import Base
+
+    user_id = "user-export-roundtrip"
+    learner_id = "learner-export-roundtrip"
+    node_id = "node-export-roundtrip"
+    db_session.add(
+        User(
+            id=user_id,
+            email="roundtrip@example.test",
+            username="roundtrip",
+            display_name="Roundtrip User",
+        )
+    )
+    db_session.flush()
+    db_session.add(
+        Learner(
+            id=learner_id,
+            user_id=user_id,
+            display_name="Roundtrip Learner",
+            timezone="UTC",
+            locale="en-US",
+        )
+    )
+    db_session.add(
+        KnowledgeNode(
+            id=node_id,
+            title="Roundtrip node",
+            knowledge_type="conceptual",
+            ownership_scope="personal",
+            status="published",
+        )
+    )
+    db_session.commit()
+
+    exported_lines = [json.loads(line) for line in export_jsonl(db_session)]
+    records = {line["type"]: line["record"] for line in exported_lines}
+    assert {"email", "username", "display_name"}.isdisjoint(records["User"])
+    assert "display_name" not in records["Learner"]
+    if omit_node_status:
+        del records["KnowledgeNode"]["status"]
+    bundle = tmp_path / "default-export.jsonl"
+    _write_jsonl(bundle, exported_lines)
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as destination:
+            dry_summary = import_jsonl(destination, bundle, dry_run=True)
+            assert dry_summary.dry_run is True
+            assert dry_summary.counts == {"User": 1, "Learner": 1, "KnowledgeNode": 1}
+            apply_summary = import_jsonl(destination, bundle, dry_run=False)
+            destination.commit()
+            assert apply_summary.dry_run is False
+            assert apply_summary.counts == dry_summary.counts
+            assert destination.get(User, user_id) is not None
+            learner = destination.get(Learner, learner_id)
+            assert learner is not None
+            assert learner.user_id == user_id
+            node = destination.get(KnowledgeNode, node_id)
+            assert node is not None
+            assert node.status == ("draft" if omit_node_status else "published")
+    finally:
+        engine.dispose()
 
 
 def test_apply_generates_unique_usernames_for_ids_with_shared_prefix(

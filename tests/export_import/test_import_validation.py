@@ -16,12 +16,14 @@ import json
 from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from lms.auth.models import User
 from lms.export_import import SCHEMA_VERSION, ExportImportError, import_jsonl
 from lms.graphs.models import KnowledgeNode
 from lms.graphs.repository import create_knowledge_node
+from lms.learners.models import Learner
 
 
 def _write(tmp_path: Path, *lines: str) -> Path:
@@ -277,6 +279,82 @@ def test_applying_writes_the_records(db_session: Session, tmp_path: Path):
     assert summary.dry_run is False
     assert summary.counts == {"User": 1}
     assert db_session.get(User, "user-1") is not None
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "apply"])
+@pytest.mark.parametrize("include_null_title", [False, True], ids=["absent", "null"])
+def test_required_field_rejects_absent_and_explicit_null(
+    db_session: Session, tmp_path: Path, include_null_title: bool, dry_run: bool
+) -> None:
+    db_session.add(
+        KnowledgeNode(
+            id="node-existing",
+            title="Existing node",
+            knowledge_type="conceptual",
+            ownership_scope="personal",
+        )
+    )
+    db_session.commit()
+    nodes = select(KnowledgeNode.id, KnowledgeNode.title).order_by(KnowledgeNode.id)
+    original_rows = db_session.execute(nodes).all()
+    db_session.autoflush = True
+    pending_node = KnowledgeNode(
+        id="node-pending",
+        title="Pending node",
+        knowledge_type="conceptual",
+        ownership_scope="personal",
+    )
+    db_session.add(pending_node)
+
+    node_id = "node-missing-title"
+    record: dict[str, object] = {
+        "id": node_id,
+        "knowledge_type": "conceptual",
+        "ownership_scope": "personal",
+    }
+    if include_null_title:
+        record["title"] = None
+    line = json.dumps({"type": "KnowledgeNode", "schema_version": SCHEMA_VERSION, "record": record})
+    path = _write(tmp_path, _node_line("node-valid"), line)
+
+    with pytest.raises(
+        ExportImportError,
+        match=f"KnowledgeNode:{node_id} missing required field title",
+    ):
+        import_jsonl(db_session, path, dry_run=dry_run)
+
+    assert pending_node in db_session.new
+    assert db_session.connection().execute(nodes).all() == original_rows
+
+
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry_run", "apply"])
+@pytest.mark.parametrize(
+    ("model", "field"), [(User, "username"), (User, "display_name"), (Learner, "display_name")]
+)
+def test_required_identity_fields_reject_explicit_null(
+    db_session: Session,
+    tmp_path: Path,
+    model: type[User] | type[Learner],
+    field: str,
+    dry_run: bool,
+) -> None:
+    record: dict[str, object] = {"id": "null-identity", field: None}
+    lines = []
+    if model is Learner:
+        lines.append(_entry())
+        record["user_id"] = "user-1"
+    record_type = model.__name__
+    lines.append(
+        json.dumps({"type": record_type, "schema_version": SCHEMA_VERSION, "record": record})
+    )
+
+    with pytest.raises(
+        ExportImportError, match=f"{record_type}:null-identity missing required field {field}"
+    ):
+        import_jsonl(db_session, _write(tmp_path, *lines), dry_run=dry_run)
+
+    assert db_session.get(model, "null-identity") is None
+    assert db_session.get(User, "user-1") is None
 
 
 def test_dry_run_rejects_wrong_source_scope_on_edge(db_session: Session, tmp_path: Path) -> None:
