@@ -705,6 +705,9 @@ def test_persisted_usage_reports_prior_day_after_restart(
     day_one = datetime(2026, 9, 20, 15, 30, tzinfo=UTC)
     now = [day_one]
     client = _persisted_fake_client(now=now)
+    # Bind the rollover callback to this test module's implementation reference so
+    # autouse stubs on usage_accounting.log_closed_day_summary cannot no-op logging.
+    client.budget.on_previous_day_closed = log_closed_day_summary
 
     try:
         client.complete(mode="study-coach", prompt="day-one coach", trace_class="formative")
