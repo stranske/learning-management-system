@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -137,7 +137,7 @@ def count_review_completions_for_scope_on_local_day(
     """Count review-queue completion events for one scope within a local-day window."""
     _require_ownership_scope(scope)
     statement = (
-        select(ReviewQueueItem)
+        select(ReviewQueueItem.decision_log)
         .join(KnowledgeNode, KnowledgeNode.id == ReviewQueueItem.knowledge_node_id)
         .where(
             ReviewQueueItem.learner_id == learner_id,
@@ -147,9 +147,8 @@ def count_review_completions_for_scope_on_local_day(
         )
     )
     total = 0
-    for item in session.scalars(statement):
-        log = item.decision_log or {}
-        events = log.get("events")
+    for log in session.scalars(statement):
+        events = (log or {}).get("events")
         if not isinstance(events, list):
             continue
         for event in events:
@@ -167,6 +166,21 @@ def count_review_completions_for_scope_on_local_day(
     return total
 
 
+def lock_review_queue_item(
+    session: Session, review_queue_item_id: str, *conditions: ColumnElement[bool]
+) -> ReviewQueueItem | None:
+    """Load the current queue item under a write lock if it still matches."""
+    # The no-op update locks the row on PostgreSQL and takes SQLite's writer lock.
+    # Refresh any cached item so the decision uses the state returned by the database.
+    return session.scalars(
+        update(ReviewQueueItem)
+        .where(ReviewQueueItem.id == review_queue_item_id, *conditions)
+        .values(updated_at=ReviewQueueItem.updated_at)
+        .returning(ReviewQueueItem)
+        .execution_options(populate_existing=True, synchronize_session=False)
+    ).one_or_none()
+
+
 def complete_review_queue_item(
     session: Session,
     *,
@@ -174,7 +188,7 @@ def complete_review_queue_item(
     actor_id: str,
 ) -> ReviewQueueItem | None:
     """Mark a queue item and its durable schedule completed."""
-    item = session.get(ReviewQueueItem, review_queue_item_id)
+    item = lock_review_queue_item(session, review_queue_item_id)
     if item is None:
         return None
     if item.status == "completed":
@@ -242,7 +256,7 @@ def re_engage_stale_review_queue_item(
     actor_id: str,
 ) -> ReviewQueueItem | None:
     """Restore a stale queue item so the learner can work it again."""
-    item = session.get(ReviewQueueItem, review_queue_item_id)
+    item = lock_review_queue_item(session, review_queue_item_id)
     if item is None:
         return None
     if item.status != "pending":
@@ -299,7 +313,7 @@ def retire_stale_review_queue_item(
     actor_id: str,
 ) -> ReviewQueueItem | None:
     """Retire a stale item without recording a successful review."""
-    item = session.get(ReviewQueueItem, review_queue_item_id)
+    item = lock_review_queue_item(session, review_queue_item_id)
     if item is None:
         return None
     if item.status == "skipped":
