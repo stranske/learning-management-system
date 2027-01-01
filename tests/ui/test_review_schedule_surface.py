@@ -131,7 +131,10 @@ def test_review_surface_shows_schedule_and_decision_reason(
     assert "Mark reviewed" in html
     assert "Clear remediation" in html
     assert "attempt_id=attempt-1" not in html
-    assert 'data-action="pause-review" disabled' in html
+    assert 'data-action="pause-review"' in html
+    assert 'data-action="pause-review" disabled' not in html
+    assert 'data-action="resume-review"' in html
+    assert 'data-action="resume-review" disabled' not in html
     assert 'name="viewport"' in html
 
 

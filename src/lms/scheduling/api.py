@@ -101,11 +101,24 @@ def list_review_queue_route(
             description="Override today's configured review cap; defaults to the learner setting.",
         ),
     ] = None,
+    resume_daily_cap: Annotated[
+        int | None,
+        Query(
+            ge=1,
+            le=100,
+            description="Gradual resume cap applied if an expired pause finalizes on read.",
+        ),
+    ] = None,
     ownership_scope: OwnershipScopeQuery = "personal",
 ) -> ReviewQueueResponse:
     """Return review queue items with reason codes, explanations, and backlog context."""
     require_learner_ownership(session, user=current_user, settings=settings, learner_id=learner_id)
     configured_cap = _resolved_daily_cap(session, learner_id, daily_cap)
+    effective_resume_cap = (
+        resume_daily_cap
+        if resume_daily_cap is not None
+        else min(configured_cap, DEFAULT_RESUME_DAILY_CAP)
+    )
     if status == "pending":
         classify_stale_review_queue_items(session, learner_id=learner_id)
         session.commit()
@@ -113,9 +126,13 @@ def list_review_queue_route(
             session,
             learner_id=learner_id,
             scope=ownership_scope,
-            settings=SchedulerSettings(daily_cap=configured_cap),
+            settings=SchedulerSettings(
+                daily_cap=configured_cap,
+                resume_daily_cap=effective_resume_cap,
+            ),
             page_limit=limit,
         )
+        session.commit()
         items = [_queue_item_read(item, ownership_scope) for item in overview.items]
         return ReviewQueueResponse(
             learner_id=learner_id,

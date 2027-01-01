@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html import escape
 from importlib.resources import files
 from json import JSONDecodeError, loads
@@ -95,10 +95,13 @@ from lms.scheduling.repository import (
 )
 from lms.scheduling.service import (
     DEFAULT_DAILY_CAP,
+    DEFAULT_RESUME_DAILY_CAP,
     ReviewQueueOverview,
     SchedulerSettings,
     classify_stale_review_queue_items,
+    end_learner_review_pause,
     get_review_queue_overview,
+    start_learner_review_pause,
 )
 from lms.settings import Settings
 from lms.sources.models import SourceReference
@@ -391,6 +394,7 @@ def learner_reviews_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
     daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
+    resume_daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the canonical learner review route."""
@@ -398,6 +402,7 @@ def learner_reviews_app_route(
         session=session,
         learner_id=learner_id,
         daily_cap=daily_cap,
+        resume_daily_cap=resume_daily_cap,
         ownership_scope=ownership_scope,
     )
 
@@ -407,6 +412,7 @@ def learner_review_app_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
     daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
+    resume_daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy learner review route for compatibility."""
@@ -414,6 +420,7 @@ def learner_review_app_route(
         session=session,
         learner_id=learner_id,
         daily_cap=daily_cap,
+        resume_daily_cap=resume_daily_cap,
         ownership_scope=ownership_scope,
     )
 
@@ -423,6 +430,7 @@ def review_surface_route(
     session: SessionDep,
     learner_id: LearnerIdDep,
     daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
+    resume_daily_cap: Annotated[int | None, Query(ge=1, le=100)] = None,
     ownership_scope: Annotated[OwnershipScope, Query()] = "personal",
 ) -> str:
     """Return the legacy Review route for compatibility."""
@@ -430,7 +438,140 @@ def review_surface_route(
         session=session,
         learner_id=learner_id,
         daily_cap=daily_cap,
+        resume_daily_cap=resume_daily_cap,
         ownership_scope=ownership_scope,
+    )
+
+
+def _review_redirect_url(
+    *,
+    learner_id: str,
+    ownership_scope: str | None = None,
+    daily_cap: str | None = None,
+) -> str:
+    parts = [f"learner_id={quote_plus(learner_id)}"]
+    if ownership_scope == "institutional":
+        parts.append("ownership_scope=institutional")
+    if daily_cap and daily_cap.isdigit():
+        cap_value = int(daily_cap)
+        if 1 <= cap_value <= 100:
+            parts.append(f"daily_cap={cap_value}")
+    return f"/app/learner/reviews?{'&'.join(parts)}"
+
+
+@router.post("/app/learner/reviews/pause")
+async def pause_reviews_from_ui_route(
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+    current_user: CurrentUserDep,
+) -> RedirectResponse:
+    """Start a learner review pause window from the Review surface."""
+    raw_form = parse_qs((await request.body()).decode(), keep_blank_values=True)
+    form = {key: values[-1] for key, values in raw_form.items()}
+    learner_id = resolve_learner_id(
+        session,
+        user=current_user,
+        settings=settings,
+        requested=form.get("learner_id") or None,
+    )
+    raw_until = (form.get("pause_until") or "").strip()
+    raw_days = (form.get("pause_days") or "").strip()
+    try:
+        if raw_until:
+            pause_until = _as_utc(datetime.fromisoformat(raw_until))
+        elif raw_days:
+            pause_days = int(raw_days)
+            if not 1 <= pause_days <= 365:
+                raise ValueError("pause_days must be between 1 and 365")
+            pause_until = _as_utc(utc_now()) + timedelta(days=pause_days)
+        else:
+            pause_until = _as_utc(utc_now()) + timedelta(days=7)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=f"Invalid pause window: {exc}",
+        ) from exc
+    try:
+        start_learner_review_pause(
+            session,
+            learner_id=learner_id,
+            pause_until=pause_until,
+        )
+    except LookupError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        ) from exc
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    session.commit()
+    return RedirectResponse(
+        url=_review_redirect_url(
+            learner_id=learner_id,
+            ownership_scope=form.get("ownership_scope"),
+            daily_cap=form.get("daily_cap"),
+        ),
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.post("/app/learner/reviews/resume")
+async def resume_reviews_from_ui_route(
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+    current_user: CurrentUserDep,
+) -> RedirectResponse:
+    """End an active review pause from the Review surface (idempotent on repeats)."""
+    raw_form = parse_qs((await request.body()).decode(), keep_blank_values=True)
+    form = {key: values[-1] for key, values in raw_form.items()}
+    learner_id = resolve_learner_id(
+        session,
+        user=current_user,
+        settings=settings,
+        requested=form.get("learner_id") or None,
+    )
+    raw_resume_cap = (form.get("resume_daily_cap") or "").strip()
+    if raw_resume_cap:
+        try:
+            resume_cap = int(raw_resume_cap)
+            if not 1 <= resume_cap <= 100:
+                raise ValueError("resume_daily_cap must be between 1 and 100")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=str(exc),
+            ) from exc
+    else:
+        learner = session.get(Learner, learner_id)
+        learner_cap = learner.daily_item_cap if learner is not None else DEFAULT_DAILY_CAP
+        resume_cap = min(learner_cap, DEFAULT_RESUME_DAILY_CAP)
+    try:
+        end_learner_review_pause(
+            session,
+            learner_id=learner_id,
+            resume_daily_cap=resume_cap,
+        )
+    except LookupError as exc:
+        session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Learner resource not found.",
+        ) from exc
+    except ValueError as exc:
+        session.rollback()
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    session.commit()
+    return RedirectResponse(
+        url=_review_redirect_url(
+            learner_id=learner_id,
+            ownership_scope=form.get("ownership_scope"),
+            daily_cap=form.get("daily_cap"),
+        ),
+        status_code=status.HTTP_303_SEE_OTHER,
     )
 
 
@@ -578,21 +719,35 @@ async def retire_stale_from_ui_route(
 
 
 def _review_surface(
-    *, session: Session, learner_id: str, daily_cap: int | None, ownership_scope: OwnershipScope
+    *,
+    session: Session,
+    learner_id: str,
+    daily_cap: int | None,
+    ownership_scope: OwnershipScope,
+    resume_daily_cap: int | None = None,
 ) -> str:
     """Return a mobile-friendly Review surface with scheduler reason codes."""
     effective_cap = daily_cap
     if effective_cap is None:
         learner = session.get(Learner, learner_id)
         effective_cap = learner.daily_item_cap if learner is not None else DEFAULT_DAILY_CAP
+    effective_resume_cap = (
+        resume_daily_cap
+        if resume_daily_cap is not None
+        else min(effective_cap, DEFAULT_RESUME_DAILY_CAP)
+    )
     classify_stale_review_queue_items(session, learner_id=learner_id)
     session.commit()
     overview = get_review_queue_overview(
         session,
         learner_id=learner_id,
         scope=ownership_scope,
-        settings=SchedulerSettings(daily_cap=effective_cap),
+        settings=SchedulerSettings(
+            daily_cap=effective_cap,
+            resume_daily_cap=effective_resume_cap,
+        ),
     )
+    session.commit()
     schedules = list_review_schedules(
         session, scope=ownership_scope, learner_id=learner_id, limit=50
     )
@@ -621,11 +776,12 @@ def _review_surface(
         blocked_total = sum(
             1 for schedule in schedules if schedule.reason_code == "blocked-prerequisite"
         )
-        empty_text = (
-            "All review items are blocked by prerequisites."
-            if blocked_total
-            else "No due review items."
-        )
+        if overview.pause_until is not None:
+            empty_text = "Reviews are paused until the vacation window ends."
+        elif blocked_total:
+            empty_text = "All review items are blocked by prerequisites."
+        else:
+            empty_text = "No due review items."
         items.append(f"<li class='queue-item empty'>{escape(empty_text)}</li>")
     schedule_items = [_review_schedule_item(schedule) for schedule in schedules]
     if not schedule_items:
@@ -636,6 +792,13 @@ def _review_surface(
     policy_items = [_review_policy_item(policy) for policy in policies]
     if not policy_items:
         policy_items.append("<li class='queue-item empty'>No active review policies.</li>")
+    controls_html = _review_pause_controls(
+        overview=overview,
+        learner_id=learner_id,
+        ownership_scope=ownership_scope,
+        daily_cap=daily_cap,
+        zone=zone,
+    )
 
     return render_page(
         "Review",
@@ -669,12 +832,61 @@ def _review_surface(
           </section>
           <section aria-labelledby="controls-heading">
             <h2 id="controls-heading">Review controls</h2>
-            <button type="button" data-action="pause-review" disabled>Pause review</button>
-            <button type="button" data-action="resume-review" disabled>Resume</button>
+            {controls_html}
           </section>
         </main>
         """,
         active_path="/app/learner",
+    )
+
+
+def _review_pause_controls(
+    *,
+    overview: ReviewQueueOverview,
+    learner_id: str,
+    ownership_scope: OwnershipScope,
+    daily_cap: int | None,
+    zone: ZoneInfo,
+) -> str:
+    """Render enabled Pause/Resume forms and any active review pause window."""
+    scope_input = (
+        f'<input type="hidden" name="ownership_scope" value="{escape(ownership_scope)}">'
+        if ownership_scope != "personal"
+        else ""
+    )
+    cap_input = (
+        f'<input type="hidden" name="daily_cap" value="{daily_cap}">'
+        if daily_cap is not None
+        else ""
+    )
+    window_html = ""
+    if overview.pause_started_at is not None and overview.pause_until is not None:
+        started = _as_utc(overview.pause_started_at)
+        until = _as_utc(overview.pause_until)
+        window_html = (
+            '<p class="pause-window">'
+            f"Active pause window: <strong>{escape(_local_day(started, zone))}</strong> "
+            f"until <strong>{escape(_local_day(until, zone))}</strong> "
+            f'(<time datetime="{escape(until.isoformat())}">'
+            f"{escape(until.date().isoformat())}</time>)."
+            "</p>"
+        )
+    return (
+        f"{window_html}"
+        '<form method="post" action="/app/learner/reviews/pause" class="review-pause-form">'
+        f'<input type="hidden" name="learner_id" value="{escape(learner_id)}">'
+        f"{scope_input}"
+        f"{cap_input}"
+        '<label for="pause_until">Pause until</label>'
+        '<input id="pause_until" name="pause_until" type="date" value="">'
+        '<button type="submit" data-action="pause-review">Pause review</button>'
+        "</form>"
+        '<form method="post" action="/app/learner/reviews/resume" class="review-resume-form">'
+        f'<input type="hidden" name="learner_id" value="{escape(learner_id)}">'
+        f"{scope_input}"
+        f"{cap_input}"
+        '<button type="submit" data-action="resume-review">Resume</button>'
+        "</form>"
     )
 
 
@@ -1344,8 +1556,12 @@ def _dashboard_surface(
         session,
         learner_id=learner_id,
         scope=ownership_scope,
-        settings=SchedulerSettings(daily_cap=saved_cap),
+        settings=SchedulerSettings(
+            daily_cap=saved_cap,
+            resume_daily_cap=min(saved_cap, DEFAULT_RESUME_DAILY_CAP),
+        ),
     )
+    session.commit()
     actions = list_feedback_actions(session, learner_id=learner_id, status="open")
     evidence = _recent_evidence(session, learner_id=learner_id)
     targets = list_capability_targets(session, learner_id=learner_id)

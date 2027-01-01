@@ -49,8 +49,7 @@
           </section>
           <section aria-labelledby="controls-heading">
             <h2 id="controls-heading">Review controls</h2>
-            <button type="button" data-action="pause-review" disabled>Pause review</button>
-            <button type="button" data-action="resume-review" disabled>Resume</button>
+            <form method="post" action="/app/learner/reviews/pause" class="review-pause-form"><input type="hidden" name="learner_id" value="snapshot-id"><label for="pause_until">Pause until</label><input id="pause_until" name="pause_until" type="date" value=""><button type="submit" data-action="pause-review">Pause review</button></form><form method="post" action="/app/learner/reviews/resume" class="review-resume-form"><input type="hidden" name="learner_id" value="snapshot-id"><button type="submit" data-action="resume-review">Resume</button></form>
           </section>
         </main>
         
