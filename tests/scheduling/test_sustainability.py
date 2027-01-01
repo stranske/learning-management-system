@@ -7,15 +7,21 @@ exercise the capped learner-visible queue after stale marking.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
 
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+import pytest
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session, sessionmaker
 
-from lms.auth.models import utc_now
+from lms.auth.models import User, utc_now
+from lms.db.base import Base
+from lms.export_import import export_jsonl, import_jsonl
+from lms.learners.models import Learner
 from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
+    complete_review_queue_item,
     re_engage_stale_review_queue_item,
     retire_stale_review_queue_item,
 )
@@ -24,12 +30,29 @@ from lms.scheduling.service import (
     SchedulerSettings,
     apply_resume_ramp,
     classify_stale_review_queue_items,
+    end_learner_review_pause,
     freeze_due_items_for_pause,
     get_review_queue_overview,
     mark_stale_queue_items,
     seed_new_learning_item,
+    start_learner_review_pause,
 )
 from tests.knowledge_nodes import add_knowledge_nodes
+
+
+def _aware_due_at(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _assert_overview_matches_schedules(session: Session, overview: ReviewQueueOverview) -> None:
+    for item in overview.items:
+        schedule = session.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None
+        assert _aware_due_at(schedule.due_at) == _aware_due_at(item.due_at)
 
 
 def _personal_overview(session: Session, *, learner_id: str, **kwargs: Any) -> ReviewQueueOverview:
@@ -71,6 +94,172 @@ def test_daily_cap_limits_returned_queue_items(db_session: Session) -> None:
     assert "obligation score" in overview.backlog_note
 
 
+def test_active_pause_hides_actionable_queue_and_freezes_new_items(db_session: Session) -> None:
+    """During pause the capped overview is empty and work added mid-window is frozen."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    db_session.add(User(id="user-pause-queue", username="pause-queue", display_name="Pause"))
+    db_session.add(
+        Learner(id="learner-pause-queue", user_id="user-pause-queue", display_name="Pause learner")
+    )
+    db_session.commit()
+    seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-queue",
+        knowledge_node_id="node-before",
+        now=fixed_now - timedelta(days=2),
+    )
+    start_learner_review_pause(
+        db_session,
+        learner_id="learner-pause-queue",
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    added_during_pause = seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-queue",
+        knowledge_node_id="node-during",
+        now=fixed_now + timedelta(hours=2),
+    )
+    db_session.commit()
+
+    assert _aware_due_at(added_during_pause.due_at) == pause_until
+    overview = _personal_overview(
+        db_session,
+        learner_id="learner-pause-queue",
+        now=fixed_now + timedelta(days=1),
+    )
+    assert overview.items == []
+    assert overview.backlog_total == 2
+    assert "review pause is active" in overview.backlog_note
+
+
+def test_pause_queue_survives_export_import_round_trip(tmp_path: Path, db_session: Session) -> None:
+    """Reloaded imports with an active pause keep the review queue non-actionable."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    user = User(id="user-pause-export", username="pause-export", display_name="Export")
+    learner = Learner(id="learner-pause-export", user_id=user.id, display_name="Export learner")
+    db_session.add_all([user, learner])
+    seed_new_learning_item(
+        db_session,
+        learner_id=learner.id,
+        knowledge_node_id="node-export-a",
+        now=fixed_now - timedelta(days=1),
+    )
+    start_learner_review_pause(
+        db_session,
+        learner_id=learner.id,
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    seed_new_learning_item(
+        db_session,
+        learner_id=learner.id,
+        knowledge_node_id="node-export-b",
+        now=fixed_now + timedelta(hours=1),
+    )
+    add_knowledge_nodes(db_session, "node-export-a", "node-export-b")
+    db_session.commit()
+
+    export_path = tmp_path / "pause-queue.jsonl"
+    export_path.write_text(
+        "\n".join(line for line in export_jsonl(db_session, include_pii="all", confirm_all=True))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    session_factory = sessionmaker(bind=engine, autoflush=False, autocommit=False)
+    with session_factory() as imported_session:
+        import_jsonl(imported_session, export_path, dry_run=False)
+        imported_session.commit()
+        overview = get_review_queue_overview(
+            imported_session,
+            learner_id=learner.id,
+            scope="personal",
+            now=fixed_now + timedelta(days=2),
+        )
+        assert overview.items == []
+        assert overview.backlog_total == 2
+        assert "review pause is active" in overview.backlog_note
+        assert overview.pause_until == pause_until
+
+        # Verify import reconciliation did not overwrite original pause-freeze
+        # metadata, so an early resume after import still ramps frozen items.
+        early_resume = fixed_now + timedelta(days=3)
+        _, ramped = end_learner_review_pause(
+            imported_session,
+            learner_id=learner.id,
+            resume_daily_cap=1,
+            now=early_resume,
+        )
+        imported_session.commit()
+        assert ramped == 2
+        ramped_overview = get_review_queue_overview(
+            imported_session,
+            learner_id=learner.id,
+            scope="personal",
+            settings=SchedulerSettings(daily_cap=10, resume_daily_cap=1),
+            now=early_resume,
+        )
+        assert len(ramped_overview.items) == 1
+        _assert_overview_matches_schedules(imported_session, ramped_overview)
+
+
+def test_pause_on_one_learner_leaves_another_learners_queue_actionable(
+    db_session: Session,
+) -> None:
+    """An active pause on learner A does not hide due work for learner B."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    db_session.add(User(id="user-a", username="pause-a", display_name="Learner A"))
+    db_session.add(User(id="user-b", username="pause-b", display_name="Learner B"))
+    db_session.add_all(
+        [
+            Learner(id="learner-pause-a", user_id="user-a", display_name="Paused learner"),
+            Learner(id="learner-pause-b", user_id="user-b", display_name="Active learner"),
+        ]
+    )
+    seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-a",
+        knowledge_node_id="node-a",
+        now=fixed_now - timedelta(days=1),
+    )
+    seed_new_learning_item(
+        db_session,
+        learner_id="learner-pause-b",
+        knowledge_node_id="node-b",
+        now=fixed_now - timedelta(days=1),
+    )
+    start_learner_review_pause(
+        db_session,
+        learner_id="learner-pause-a",
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    db_session.commit()
+
+    paused_overview = _personal_overview(
+        db_session,
+        learner_id="learner-pause-a",
+        now=fixed_now + timedelta(hours=1),
+    )
+    active_overview = _personal_overview(
+        db_session,
+        learner_id="learner-pause-b",
+        now=fixed_now + timedelta(hours=1),
+        settings=SchedulerSettings(daily_cap=5),
+    )
+
+    assert paused_overview.items == []
+    assert "review pause is active" in paused_overview.backlog_note
+    assert len(active_overview.items) == 1
+    assert "review pause is active" not in active_overview.backlog_note
+
+
 def test_pause_freezes_due_times_and_resume_ramps_items(db_session: Session) -> None:
     """Pause mode defers due items and resume ramp spreads the backlog."""
     fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
@@ -108,6 +297,220 @@ def test_pause_freezes_due_times_and_resume_ramps_items(db_session: Session) -> 
     assert due_dates.count(resume_now) == 2
     assert due_dates.count(resume_now + timedelta(days=1)) == 2
     assert all(item.decision_log["events"][-1]["rule"] == "resume-ramp" for item in items)
+
+
+def test_early_resume_restores_frozen_items_before_ramp(db_session: Session) -> None:
+    """Ending pause before ``pause_until`` still ramps frozen backlog gradually."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    early_resume = fixed_now + timedelta(days=3)
+    db_session.add(User(id="user-early", username="early", display_name="Early"))
+    db_session.add(Learner(id="learner-early", user_id="user-early", display_name="Early learner"))
+    items = [
+        seed_new_learning_item(
+            db_session,
+            learner_id="learner-early",
+            knowledge_node_id=f"node-{index}",
+            now=fixed_now - timedelta(days=index + 1),
+        )
+        for index in range(4)
+    ]
+    start_learner_review_pause(
+        db_session,
+        learner_id="learner-early",
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+
+    _, ramped = end_learner_review_pause(
+        db_session,
+        learner_id="learner-early",
+        resume_daily_cap=2,
+        now=early_resume,
+    )
+
+    assert ramped == 4
+    due_dates = [item.due_at for item in items]
+    assert due_dates.count(early_resume) == 2
+    assert due_dates.count(early_resume + timedelta(days=1)) == 2
+    for item in items:
+        assert item.decision_log["events"][-1]["rule"] == "resume-ramp"
+        schedule = db_session.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None
+        assert _aware_due_at(schedule.due_at) == _aware_due_at(item.due_at)
+
+
+@pytest.mark.parametrize("resume_mode", ["early", "expired"])
+def test_resume_cap_two_exposes_four_frozen_items_over_two_days(
+    db_session: Session, resume_mode: Literal["early", "expired"]
+) -> None:
+    """Early resume and natural expiry both ramp two items per day with matching schedules."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    learner_id = f"learner-ramp-{resume_mode}"
+    db_session.add(
+        User(id=f"user-{resume_mode}", username=f"ramp-{resume_mode}", display_name="Ramp")
+    )
+    db_session.add(
+        Learner(id=learner_id, user_id=f"user-{resume_mode}", display_name="Ramp learner")
+    )
+    items = [
+        seed_new_learning_item(
+            db_session,
+            learner_id=learner_id,
+            knowledge_node_id=f"node-{index}",
+            now=fixed_now - timedelta(days=index + 1),
+        )
+        for index in range(4)
+    ]
+    start_learner_review_pause(
+        db_session,
+        learner_id=learner_id,
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    ramp_settings = SchedulerSettings(daily_cap=10, resume_daily_cap=2)
+
+    if resume_mode == "early":
+        day_one = fixed_now + timedelta(days=3)
+        end_learner_review_pause(
+            db_session,
+            learner_id=learner_id,
+            resume_daily_cap=2,
+            now=day_one,
+        )
+    else:
+        day_one = pause_until
+        _personal_overview(db_session, learner_id=learner_id, settings=ramp_settings, now=day_one)
+        learner = db_session.get(Learner, learner_id)
+        assert learner is not None
+        assert learner.review_pause_started_at is None
+        assert learner.review_pause_until is None
+
+    ramped_due_dates = sorted(_aware_due_at(item.due_at) for item in items)
+    assert ramped_due_dates.count(day_one) == 2
+    assert ramped_due_dates.count(day_one + timedelta(days=1)) == 2
+
+    overview_day_one = _personal_overview(
+        db_session, learner_id=learner_id, settings=ramp_settings, now=day_one
+    )
+    assert len(overview_day_one.items) == 2
+    _assert_overview_matches_schedules(db_session, overview_day_one)
+
+    for item in overview_day_one.items:
+        complete_review_queue_item(
+            db_session, review_queue_item_id=item.id, actor_id=f"user-{resume_mode}"
+        )
+    db_session.flush()
+
+    day_two = day_one + timedelta(days=1)
+    overview_day_two = _personal_overview(
+        db_session, learner_id=learner_id, settings=ramp_settings, now=day_two
+    )
+    assert len(overview_day_two.items) == 2
+    _assert_overview_matches_schedules(db_session, overview_day_two)
+    day_one_ids = {item.id for item in overview_day_one.items}
+    day_two_ids = {item.id for item in overview_day_two.items}
+    assert day_one_ids.isdisjoint(day_two_ids)
+    assert day_one_ids | day_two_ids == {item.id for item in items}
+
+
+@pytest.mark.parametrize("resume_mode", ["early", "expired"])
+def test_repeated_resume_and_queue_reads_keep_dates_and_single_ramp_event(
+    db_session: Session, resume_mode: Literal["early", "expired"]
+) -> None:
+    """Repeated resume calls and queue reads do not drift dates or duplicate ramp events."""
+    fixed_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    pause_until = fixed_now + timedelta(days=7)
+    learner_id = f"learner-idempotent-resume-{resume_mode}"
+    db_session.add(
+        User(id=f"user-idem-{resume_mode}", username=f"idem-{resume_mode}", display_name="Idem")
+    )
+    db_session.add(
+        Learner(id=learner_id, user_id=f"user-idem-{resume_mode}", display_name="Idem learner")
+    )
+    items = [
+        seed_new_learning_item(
+            db_session,
+            learner_id=learner_id,
+            knowledge_node_id=f"node-idem-{resume_mode}-{index}",
+            now=fixed_now - timedelta(days=index + 1),
+        )
+        for index in range(4)
+    ]
+    start_learner_review_pause(
+        db_session,
+        learner_id=learner_id,
+        pause_until=pause_until,
+        now=fixed_now,
+    )
+    db_session.commit()
+
+    # Starting a second pause while active fails cleanly even after SQLite round-trip.
+    with pytest.raises(ValueError, match="already active"):
+        start_learner_review_pause(
+            db_session,
+            learner_id=learner_id,
+            pause_until=pause_until + timedelta(days=1),
+            now=fixed_now + timedelta(hours=1),
+        )
+
+    ramp_settings = SchedulerSettings(daily_cap=10, resume_daily_cap=2)
+    if resume_mode == "early":
+        day_one = fixed_now + timedelta(days=3)
+        _, first_ramped = end_learner_review_pause(
+            db_session,
+            learner_id=learner_id,
+            resume_daily_cap=2,
+            now=day_one,
+        )
+        assert first_ramped == 4
+    else:
+        day_one = pause_until
+        _personal_overview(db_session, learner_id=learner_id, settings=ramp_settings, now=day_one)
+    db_session.commit()
+
+    initial_item_dates = {item.id: _aware_due_at(item.due_at) for item in items}
+    initial_schedule_dates = {
+        item.id: _aware_due_at(
+            db_session.scalar(
+                select(ReviewSchedule.due_at).where(ReviewSchedule.review_queue_item_id == item.id)
+            )
+            or fixed_now
+        )
+        for item in items
+    }
+    assert initial_schedule_dates == initial_item_dates
+
+    # Repeat resume and overview reads even as the clock moves forward.
+    for offset_hours in (0, 2, 5):
+        later = day_one + timedelta(hours=offset_hours)
+        _, repeated_ramped = end_learner_review_pause(
+            db_session,
+            learner_id=learner_id,
+            resume_daily_cap=2,
+            now=later,
+        )
+        assert repeated_ramped == 0
+        _personal_overview(db_session, learner_id=learner_id, settings=ramp_settings, now=later)
+    db_session.commit()
+
+    for item in items:
+        db_session.refresh(item)
+        assert _aware_due_at(item.due_at) == initial_item_dates[item.id]
+        schedule = db_session.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None
+        assert _aware_due_at(schedule.due_at) == initial_item_dates[item.id]
+        ramp_events = [
+            event
+            for event in item.decision_log.get("events", [])
+            if isinstance(event, dict) and event.get("rule") == "resume-ramp"
+        ]
+        assert len(ramp_events) == 1
 
 
 def test_stale_item_is_flagged(db_session: Session) -> None:

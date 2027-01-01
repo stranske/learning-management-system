@@ -12,11 +12,101 @@ from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from lms.auth.models import User, utc_now
-from lms.graphs.models import KnowledgeNode
-from lms.learners.models import Learner, LearningGoal
-from lms.prompts.models import Prompt, PromptVersion
+from lms.auth.models import utc_now
+from lms.prompts.models import PromptVersion
 from lms.settings import get_settings
+
+
+def _seed_legacy_prompt_at_revision_0036(connection) -> None:
+    """Insert a published prompt graph using only columns present at revision 0036.
+
+    Migration tests pin Alembic below head while application models may include
+    newer learner columns; ORM inserts would target columns the legacy schema
+    lacks, so use explicit SQL for this fixture.
+    """
+    now = utc_now().isoformat()
+    connection.execute(
+        text("""
+            INSERT INTO users (id, email, username, display_name, is_local, created_at, updated_at)
+            VALUES (
+                'user-legacy', NULL, 'legacy-learner', 'Learner', 1, :now, :now
+            )
+            """),
+        {"now": now},
+    )
+    connection.execute(
+        text("""
+            INSERT INTO learners (
+                id, user_id, display_name, timezone, locale,
+                daily_minutes_target, daily_item_cap, created_at, updated_at
+            )
+            VALUES (
+                'learner-1', 'user-legacy', 'Learner', 'UTC', 'en-US',
+                10, 25, :now, :now
+            )
+            """),
+        {"now": now},
+    )
+    connection.execute(
+        text("""
+            INSERT INTO knowledge_nodes (
+                id, title, knowledge_type, ownership_scope, status, provenance,
+                created_at, updated_at
+            )
+            VALUES (
+                'node-algebra', 'Algebra', 'procedural', 'personal', 'published', 'manual',
+                :now, :now
+            )
+            """),
+        {"now": now},
+    )
+    connection.execute(
+        text("""
+            INSERT INTO learning_goals (
+                id, learner_id, title, knowledge_type, status, ownership_scope,
+                created_at, updated_at
+            )
+            VALUES (
+                'goal-algebra', 'learner-1', 'Explain algebra', 'procedural', 'active',
+                'personal', :now, :now
+            )
+            """),
+        {"now": now},
+    )
+    connection.execute(
+        text("""
+            INSERT INTO prompts (
+                id, target_node_id, learning_goal_id, knowledge_type,
+                intended_cognitive_action, demand_level, expected_answer_form,
+                status, authoring_method, authoring_actor, reviewing_actor,
+                approval_timestamp, created_at, updated_at
+            )
+            VALUES (
+                'prompt-1', 'node-algebra', 'goal-algebra', 'procedural',
+                'explain', 'high', 'short-text',
+                'published', 'human-authored', 'author-1', 'reviewer-1',
+                :now, :now, :now
+            )
+            """),
+        {"now": now},
+    )
+    for number in (1, 2):
+        connection.execute(
+            text("""
+                INSERT INTO prompt_versions (
+                    id, prompt_id, version_number, body, created_by, created_at
+                )
+                VALUES (
+                    :version_id, 'prompt-1', :version_number, :body, 'author-1', :now
+                )
+                """),
+            {
+                "version_id": f"version-{number}",
+                "version_number": number,
+                "body": f"Wording {number}",
+                "now": now,
+            },
+        )
 
 
 def test_alembic_upgrade_head_creates_attempts_table(
@@ -82,42 +172,8 @@ def test_attempt_context_migration_preserves_unknown_legacy_rows_and_downgrades(
     try:
         # Even a matching, currently published prompt cannot establish which
         # version or task metadata a historical attempt originally presented.
-        with Session(engine) as session:
-            prompt = Prompt(
-                id="prompt-1",
-                target_node=KnowledgeNode(
-                    title="Algebra", knowledge_type="procedural", ownership_scope="personal"
-                ),
-                learning_goal=LearningGoal(
-                    title="Explain algebra",
-                    knowledge_type="procedural",
-                    ownership_scope="personal",
-                    learner=Learner(
-                        display_name="Learner",
-                        user=User(username="legacy-learner", display_name="Learner"),
-                    ),
-                ),
-                knowledge_type="procedural",
-                intended_cognitive_action="explain",
-                demand_level="high",
-                expected_answer_form="short-text",
-                authoring_method="human-authored",
-                authoring_actor="author-1",
-                status="published",
-                reviewing_actor="reviewer-1",
-                approval_timestamp=utc_now(),
-                versions=[
-                    PromptVersion(
-                        id=f"version-{number}",
-                        version_number=number,
-                        body=f"Wording {number}",
-                        created_by="author-1",
-                    )
-                    for number in (1, 2)
-                ],
-            )
-            session.add(prompt)
-            session.commit()
+        with engine.begin() as connection:
+            _seed_legacy_prompt_at_revision_0036(connection)
         with engine.begin() as connection:
             connection.execute(
                 text(

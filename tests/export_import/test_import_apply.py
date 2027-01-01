@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from sqlalchemy import create_engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from lms.auth.models import User
+from lms.db.base import Base
 from lms.export_import import export_jsonl, import_jsonl
 from lms.learners.models import Learner
 from lms.prompts.models import Prompt, PromptVersion, PromptVersionSourceSnapshot
@@ -17,6 +20,40 @@ from lms.prompts.models import Prompt, PromptVersion, PromptVersionSourceSnapsho
 
 def _write_jsonl(path: Path, records: list[dict[str, object]]) -> None:
     path.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+
+
+def test_apply_round_trips_learner_review_pause_window(tmp_path: Path, db_session: Session) -> None:
+    started = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    until = datetime(2026, 1, 8, 12, 0, tzinfo=UTC)
+    user = User(id="user-1", email="ada@example.com", username="ada", display_name="Ada")
+    learner = Learner(
+        id="learner-1",
+        user_id=user.id,
+        display_name="Ada",
+        review_pause_started_at=started,
+        review_pause_until=until,
+    )
+    db_session.add_all([user, learner])
+    db_session.commit()
+
+    path = tmp_path / "pause-learner.jsonl"
+    path.write_text(
+        "\n".join(line for line in export_jsonl(db_session, include_pii="all", confirm_all=True))
+        + "\n",
+        encoding="utf-8",
+    )
+
+    engine = create_engine("sqlite+pysqlite:///:memory:")
+    Base.metadata.create_all(engine)
+    with Session(engine) as destination:
+        import_jsonl(destination, path, dry_run=False)
+        destination.commit()
+        imported = destination.get(Learner, "learner-1")
+    assert imported is not None
+    assert imported.review_pause_started_at is not None
+    assert imported.review_pause_until is not None
+    assert imported.review_pause_started_at.replace(tzinfo=UTC) == started
+    assert imported.review_pause_until.replace(tzinfo=UTC) == until
 
 
 def test_apply_writes_after_dry_run_validation_passes(tmp_path: Path, db_session: Session) -> None:

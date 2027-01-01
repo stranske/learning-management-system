@@ -61,6 +61,24 @@ class ReviewQueueResponse(BaseModel):
     items: list[ReviewQueueItemRead]
 
 
+class ReviewPauseCreate(BaseModel):
+    """Input for starting a review pause / vacation window."""
+
+    pause_until: datetime
+
+
+class ReviewPauseStateRead(BaseModel):
+    """Serializable learner review pause state after pause or resume."""
+
+    learner_id: str
+    review_pause_started_at: datetime | None
+    review_pause_until: datetime | None
+    queue_items_affected: int = Field(
+        ge=0,
+        description="Queue items frozen on pause or rescheduled on resume.",
+    )
+
+
 class RemediationTriggerCreate(BaseModel):
     """Input for creating one deterministic remediation trigger."""
 

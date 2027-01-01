@@ -74,6 +74,7 @@ from lms.scheduling.models import (
     ReviewSchedule,
     SchedulerDecision,
 )
+from lms.scheduling.service import reconcile_active_review_pauses_after_import
 from lms.sources.models import SourceReference
 
 SCHEMA_VERSION = 1
@@ -429,6 +430,8 @@ PERSISTED_RELATIONSHIP_KEYS = {
 
 # Privacy-preserving exports omit these columns unless include_pii="all" with confirm_all.
 # User.email, User.username, User.display_name, and Learner.display_name are PII.
+# Learner.review_pause_started_at and Learner.review_pause_until are exported as
+# ordinary timestamp columns so pause/vacation state survives portable backup.
 PII_FIELDS = {
     "User": {"email", "username", "display_name"},
     "Learner": {"display_name"},
@@ -551,6 +554,8 @@ def import_jsonl(
             # Serialize imports with normal INSERTs before allocating explicit IDs.
             session.execute(text("LOCK TABLE audit_events IN SHARE ROW EXCLUSIVE MODE"))
         _apply_entries(session, entries)
+        session.flush()
+        reconcile_active_review_pauses_after_import(session)
         session.flush()
         if reseed_audit:
             # Explicit PostgreSQL IDs do not advance SERIAL. Never rewind a sequence
