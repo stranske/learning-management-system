@@ -185,6 +185,7 @@ def test_stale_item_updates_linked_review_schedule(db_session: Session) -> None:
 def test_stale_classification_preserves_concurrent_completion(
     review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A completion committed after candidate selection survives stale classification."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
     learner_id = "learner-race"
@@ -218,22 +219,18 @@ def test_stale_classification_preserves_concurrent_completion(
         marked = classify_stale_review_queue_items(review_tab, learner_id=learner_id, now=now)
         review_tab.commit()
 
-        overview = get_review_queue_overview(
-            review_tab,
-            learner_id=learner_id,
-            scope="personal",
-            settings=SchedulerSettings(daily_cap=1),
-            now=now,
-        )
-        assert overview.backlog_total == 2
-        assert overview.items == []
-
     with review_sessions() as persisted:
         item = persisted.get(ReviewQueueItem, old.id)
-        assert (
-            item is not None and item.status == "completed" and item.reason_code == "new-learning"
-        )
-        assert [event["rule"] for event in item.decision_log["events"]] == ["review-queue-complete"]
+        assert item is not None and item.status == "completed"
+        assert item.reason_code == "new-learning"
+        assert item.decision_log["events"] == [
+            {
+                "rule": "review-queue-complete",
+                "at": now.isoformat(),
+                "actor_id": "learner-tab",
+                "previous_status": "pending",
+            }
+        ]
         schedule = persisted.scalar(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == old.id)
         )
@@ -249,6 +246,50 @@ def test_stale_classification_preserves_concurrent_completion(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == still_pending.id)
         )
         assert pending_schedule is not None and pending_schedule.schedule_state == "stale"
+
+        overview = get_review_queue_overview(
+            persisted,
+            learner_id=learner_id,
+            scope="personal",
+            settings=SchedulerSettings(daily_cap=1),
+            now=now,
+        )
+        assert overview.backlog_total == 2
+        assert overview.items == []
+
+
+def test_daily_cap_counts_completion_when_queue_item_is_already_loaded(
+    review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cap reflects a committed completion even with an older item in memory."""
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
+    learner_id = "learner-cap-race"
+    with review_sessions.begin() as setup:
+        add_knowledge_nodes(setup, "first", "next")
+        first = seed_new_learning_item(
+            setup, learner_id=learner_id, knowledge_node_id="first", now=now - timedelta(days=1)
+        )
+        seed_new_learning_item(setup, learner_id=learner_id, knowledge_node_id="next", now=now)
+
+    with review_sessions() as review_tab:
+        cached = review_tab.get(ReviewQueueItem, first.id)
+        assert cached is not None and cached.status == "pending"
+        with review_sessions.begin() as other_tab:
+            completed = complete_review_queue_item(
+                other_tab, review_queue_item_id=first.id, actor_id="learner-tab"
+            )
+            assert completed is not None and completed.status == "completed"
+
+        overview = get_review_queue_overview(
+            review_tab,
+            learner_id=learner_id,
+            scope="personal",
+            settings=SchedulerSettings(daily_cap=1),
+            now=now,
+        )
+        assert overview.backlog_total == 1
+        assert overview.items == []
 
 
 # <!-- deliberate-break: test=tests/scheduling/test_sustainability.py::test_stale_classification_appends_single_mark_stale_event_when_run_twice test-file=tests/scheduling/test_sustainability.py break-file=src/lms/scheduling/service.py -->
@@ -340,6 +381,7 @@ def test_stale_re_engage_and_retire_update_schedules_without_successful_review(
 def test_stale_resolution_preserves_first_committed_action(
     review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, retire_first: bool
 ) -> None:
+    """Overlapping requests preserve the first action's schedule and audit event."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
     old_due_at = now - timedelta(days=90)
@@ -369,10 +411,18 @@ def test_stale_resolution_preserves_first_committed_action(
         cached = later_tab.get(ReviewQueueItem, item.id)
         assert cached is not None and cached.status == "pending" and cached.reason_code == "stale"
         with review_sessions.begin() as first_tab:
-            first(first_tab, review_queue_item_id=item.id, actor_id="first-tab")
-        second(later_tab, review_queue_item_id=item.id, actor_id="later-tab")
+            winner = first(first_tab, review_queue_item_id=item.id, actor_id="first-tab")
+            assert winner is not None and (winner.status, winner.reason_code) == (status, reason)
+        result = second(later_tab, review_queue_item_id=item.id, actor_id="later-tab")
 
     with review_sessions() as persisted:
+        schedule = persisted.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None and schedule.schedule_state == schedule_state
+        assert schedule.reason_code == reason
+        assert schedule.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
+
         resolved = persisted.get(ReviewQueueItem, item.id)
         assert resolved is not None
         assert resolved.status == status
@@ -381,12 +431,7 @@ def test_stale_resolution_preserves_first_committed_action(
         events = resolved.decision_log["events"]
         assert [event["rule"] for event in events] == ["mark-stale", rule]
         assert events[-1]["actor_id"] == "first-tab"
-        schedule = persisted.scalar(
-            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
-        )
-        assert schedule is not None and schedule.schedule_state == schedule_state
-        assert schedule.reason_code == reason
-        assert schedule.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
+        assert result is not None and (result.status, result.reason_code) == (status, reason)
 
 
 def test_stale_re_engage_and_retire_are_idempotent(db_session: Session) -> None:
