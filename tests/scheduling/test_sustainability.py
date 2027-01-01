@@ -189,9 +189,15 @@ def test_stale_classification_preserves_concurrent_completion(
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
     learner_id = "learner-race"
     with review_sessions.begin() as setup:
-        add_knowledge_nodes(setup, "old", "fresh")
+        add_knowledge_nodes(setup, "old", "still-pending", "fresh")
         old = seed_new_learning_item(
             setup, learner_id=learner_id, knowledge_node_id="old", now=now - timedelta(days=90)
+        )
+        still_pending = seed_new_learning_item(
+            setup,
+            learner_id=learner_id,
+            knowledge_node_id="still-pending",
+            now=now - timedelta(days=90),
         )
         seed_new_learning_item(setup, learner_id=learner_id, knowledge_node_id="fresh", now=now)
 
@@ -219,7 +225,7 @@ def test_stale_classification_preserves_concurrent_completion(
             settings=SchedulerSettings(daily_cap=1),
             now=now,
         )
-        assert overview.backlog_total == 1
+        assert overview.backlog_total == 2
         assert overview.items == []
 
     with review_sessions() as persisted:
@@ -233,7 +239,16 @@ def test_stale_classification_preserves_concurrent_completion(
         )
         assert schedule is not None and schedule.schedule_state == "completed"
         assert schedule.reason_code == "new-learning"
-        assert marked == 0
+
+        assert marked == 1
+        pending = persisted.get(ReviewQueueItem, still_pending.id)
+        assert (
+            pending is not None and pending.status == "pending" and pending.reason_code == "stale"
+        )
+        pending_schedule = persisted.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == still_pending.id)
+        )
+        assert pending_schedule is not None and pending_schedule.schedule_state == "stale"
 
 
 # <!-- deliberate-break: test=tests/scheduling/test_sustainability.py::test_stale_classification_appends_single_mark_stale_event_when_run_twice test-file=tests/scheduling/test_sustainability.py break-file=src/lms/scheduling/service.py -->
@@ -321,21 +336,24 @@ def test_stale_re_engage_and_retire_update_schedules_without_successful_review(
     assert complete_events == []
 
 
-@pytest.mark.parametrize("retire_first", [True, False])
+@pytest.mark.parametrize("retire_first", [True, False], ids=["retire-wins", "re-engage-wins"])
 def test_stale_resolution_preserves_first_committed_action(
-    review_sessions: sessionmaker[Session], retire_first: bool
+    review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, retire_first: bool
 ) -> None:
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
+    old_due_at = now - timedelta(days=90)
     learner_id = "learner-stale-race"
     with review_sessions.begin() as setup:
         item = seed_new_learning_item(
-            setup, learner_id=learner_id, knowledge_node_id="old", now=now - timedelta(days=90)
+            setup, learner_id=learner_id, knowledge_node_id="old", now=old_due_at
         )
         assert mark_stale_queue_items(setup, learner_id=learner_id, now=now) == 1
 
     if retire_first:
         first, second = retire_stale_review_queue_item, re_engage_stale_review_queue_item
         status, reason, schedule_state, rule = "skipped", "stale", "skipped", "stale-retired"
+        expected_due_at = old_due_at
     else:
         first, second = re_engage_stale_review_queue_item, retire_stale_review_queue_item
         status, reason, schedule_state, rule = (
@@ -344,6 +362,7 @@ def test_stale_resolution_preserves_first_committed_action(
             "scheduled",
             "stale-re-engage",
         )
+        expected_due_at = now
 
     with review_sessions.begin() as later_tab:
         # The route loads the item for its ownership check before applying the action.
@@ -355,7 +374,10 @@ def test_stale_resolution_preserves_first_committed_action(
 
     with review_sessions() as persisted:
         resolved = persisted.get(ReviewQueueItem, item.id)
-        assert resolved is not None and resolved.status == status and resolved.reason_code == reason
+        assert resolved is not None
+        assert resolved.status == status
+        assert resolved.reason_code == reason
+        assert resolved.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
         events = resolved.decision_log["events"]
         assert [event["rule"] for event in events] == ["mark-stale", rule]
         assert events[-1]["actor_id"] == "first-tab"
@@ -364,6 +386,7 @@ def test_stale_resolution_preserves_first_committed_action(
         )
         assert schedule is not None and schedule.schedule_state == schedule_state
         assert schedule.reason_code == reason
+        assert schedule.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
 
 
 def test_stale_re_engage_and_retire_are_idempotent(db_session: Session) -> None:
