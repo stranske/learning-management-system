@@ -117,6 +117,13 @@ def test_priority_metrics_covered() -> None:
     )
 
 
+def test_transfer_metrics_are_prioritized() -> None:
+    catalog = load_catalog(CATALOG_PATH)
+    transfer_metrics = {"fsrs_card_mutated", "fsrs_due_assigned"}
+    missing = transfer_metrics.difference(catalog.get("priority_metrics", []))
+    assert not missing, f"Transfer metrics missing from priority_metrics: {sorted(missing)}"
+
+
 def test_emit_coverage_report(tmp_path: Path) -> None:
     expected = _build_manifest().to_markdown()
     report_path = (
