@@ -2,9 +2,10 @@
 #
 # Surface: lms.scheduling.service.schedule_from_attempt
 #   (attempt + scored evidence) -> a ReviewQueueItem the adapter reduces to a
-#   flat dict of scalars: next_interval_days, repetition_count,
+#   flat dict of 11 scalars: next_interval_days, repetition_count,
 #   fsrs_rating_value, signal_severity, priority, is_reset, is_remediation,
-#   is_due_review, fsrs_scheduling_included.
+#   is_due_review, fsrs_scheduling_included, fsrs_card_mutated,
+#   fsrs_due_assigned.
 #
 # Same shape as the TMP / trip-planner / Counter_Risk kits, but here a
 # "scenario" is a bundle of the evidence SIGNAL fields the scheduler keys on,
@@ -250,8 +251,12 @@ directionals:
     enforce: true
 
 # ---------------------------------------------------------------------------
-# Coverage manifest: every scalar the surface produces should be exercised by a
-# directional check (or explained as a gap). Keys are flat metric names.
+# Coverage manifest: directional coverage over the 11 flat scalar output
+# metrics emitted by adapter.py (METRIC_NAMES). The 9 priority_metrics below
+# (including the transfer checks fsrs_card_mutated and fsrs_due_assigned) must
+# each have a directional check; the remaining two reason flags (is_remediation
+# and is_due_review) are covered by the reason_flags_one_hot policy invariant
+# in tests/baseline/invariants.py rather than standalone directional checks.
 # ---------------------------------------------------------------------------
 priority_metrics:
   - next_interval_days
