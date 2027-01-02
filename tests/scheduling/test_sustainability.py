@@ -186,12 +186,14 @@ def test_stale_item_updates_linked_review_schedule(db_session: Session) -> None:
     assert schedule.reason_code == "stale"
 
 
+@pytest.mark.parametrize("preload_item", [False, True], ids=["fresh-session", "cached-item"])
 def test_stale_classification_preserves_concurrent_completion(
-    review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
+    review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, preload_item: bool
 ) -> None:
     """Opening Review counts a completion committed after stale candidate selection."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
-    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
+    completed_at = now + timedelta(minutes=1)
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: completed_at)
     monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: now)
     learner_id = "learner-race"
     with review_sessions.begin() as setup:
@@ -219,8 +221,9 @@ def test_stale_classification_preserves_concurrent_completion(
         return candidates()
 
     with review_sessions() as review_tab:
-        cached = review_tab.get(ReviewQueueItem, old.id)
-        assert cached is not None and cached.status == "pending"
+        if preload_item:
+            cached = review_tab.get(ReviewQueueItem, old.id)
+            assert cached is not None and cached.status == "pending"
         event.listen(review_tab, "do_orm_execute", complete_after_candidate_read, once=True)
         html = learner_reviews_app_route(review_tab, learner_id, daily_cap=1)
 
@@ -232,19 +235,22 @@ def test_stale_classification_preserves_concurrent_completion(
             "events": [
                 {
                     "rule": "review-queue-complete",
-                    "at": now.isoformat(),
+                    "at": completed_at.isoformat(),
                     "actor_id": "learner-tab",
                     "previous_status": "pending",
                 }
             ],
         }
         assert item.reason_code == "new-learning"
+        assert item.reason_explanation == old.reason_explanation
+        assert item.priority == old.priority
+        assert item.updated_at.replace(tzinfo=now.tzinfo) == completed_at
         schedule = persisted.scalar(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == old.id)
         )
         assert schedule is not None and schedule.schedule_state == "completed"
         assert schedule.reason_code == "new-learning"
-        assert schedule.updated_at.replace(tzinfo=now.tzinfo) == now
+        assert schedule.updated_at.replace(tzinfo=now.tzinfo) == completed_at
         start_of_day = now.replace(hour=0)
         assert (
             count_review_completions_for_scope_on_local_day(
@@ -477,6 +483,7 @@ def test_stale_resolution_preserves_first_committed_action(
         assert resolved.status == status
         assert resolved.reason_code == reason
         assert resolved.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
+        assert resolved.updated_at.replace(tzinfo=now.tzinfo) == now
 
         schedule = persisted.scalar(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
