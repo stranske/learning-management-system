@@ -34,6 +34,7 @@ from lms.scheduling.service import (
     mark_stale_queue_items,
     seed_new_learning_item,
 )
+from lms.ui.api import learner_reviews_app_route
 from tests.knowledge_nodes import add_knowledge_nodes
 
 
@@ -185,9 +186,10 @@ def test_stale_item_updates_linked_review_schedule(db_session: Session) -> None:
 def test_stale_classification_preserves_concurrent_completion(
     review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A completion committed after candidate selection survives stale classification."""
+    """Opening Review counts a completion committed after stale candidate selection."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
+    monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: now)
     learner_id = "learner-race"
     with review_sessions.begin() as setup:
         add_knowledge_nodes(setup, "old", "still-pending", "fresh")
@@ -216,8 +218,10 @@ def test_stale_classification_preserves_concurrent_completion(
         cached = review_tab.get(ReviewQueueItem, old.id)
         assert cached is not None and cached.status == "pending"
         event.listen(review_tab, "do_orm_execute", complete_after_candidate_read, once=True)
-        marked = classify_stale_review_queue_items(review_tab, learner_id=learner_id, now=now)
-        review_tab.commit()
+        html = learner_reviews_app_route(review_tab, learner_id, daily_cap=1)
+
+    assert "Backlog: <strong>2</strong>" in html
+    assert "No due review items." in html
 
     with review_sessions() as persisted:
         item = persisted.get(ReviewQueueItem, old.id)
@@ -237,7 +241,6 @@ def test_stale_classification_preserves_concurrent_completion(
         assert schedule is not None and schedule.schedule_state == "completed"
         assert schedule.reason_code == "new-learning"
 
-        assert marked == 1
         pending = persisted.get(ReviewQueueItem, still_pending.id)
         assert (
             pending is not None and pending.status == "pending" and pending.reason_code == "stale"
@@ -246,16 +249,6 @@ def test_stale_classification_preserves_concurrent_completion(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == still_pending.id)
         )
         assert pending_schedule is not None and pending_schedule.schedule_state == "stale"
-
-        overview = get_review_queue_overview(
-            persisted,
-            learner_id=learner_id,
-            scope="personal",
-            settings=SchedulerSettings(daily_cap=1),
-            now=now,
-        )
-        assert overview.backlog_total == 2
-        assert overview.items == []
 
 
 def test_completion_rechecks_item_after_concurrent_stale_classification(
@@ -450,6 +443,7 @@ def test_stale_resolution_preserves_first_committed_action(
         with review_sessions.begin() as first_tab:
             winner = first(first_tab, review_queue_item_id=item.id, actor_id="first-tab")
             assert winner is not None and (winner.status, winner.reason_code) == (status, reason)
+        monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now + timedelta(minutes=1))
         result = second(later_tab, review_queue_item_id=item.id, actor_id="later-tab")
 
     with review_sessions() as persisted:
@@ -459,6 +453,7 @@ def test_stale_resolution_preserves_first_committed_action(
         assert schedule is not None and schedule.schedule_state == schedule_state
         assert schedule.reason_code == reason
         assert schedule.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
+        assert schedule.updated_at.replace(tzinfo=now.tzinfo) == now
 
         resolved = persisted.get(ReviewQueueItem, item.id)
         assert resolved is not None
@@ -468,6 +463,7 @@ def test_stale_resolution_preserves_first_committed_action(
         events = resolved.decision_log["events"]
         assert [event["rule"] for event in events] == ["mark-stale", rule]
         assert events[-1]["actor_id"] == "first-tab"
+        assert events[-1]["at"] == now.isoformat()
         assert result is not None and (result.status, result.reason_code) == (status, reason)
 
 
