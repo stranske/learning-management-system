@@ -310,6 +310,49 @@ def test_stale_classification_preserves_concurrent_completion(
     assert (fresh_completion_action in html) == (expected_returned == 1)
 
 
+def test_stale_classification_preserves_first_committed_classification(
+    review_sessions: sessionmaker[Session],
+) -> None:
+    """A second Review request cannot replace the stale decision it raced with."""
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    first_marked_at = now - timedelta(minutes=1)
+    learner_id = "learner-concurrent-classification"
+    with review_sessions.begin() as setup:
+        item = seed_new_learning_item(
+            setup, learner_id=learner_id, knowledge_node_id="old", now=now - timedelta(days=90)
+        )
+
+    def classify_after_candidate_read(state: ORMExecuteState) -> Result[Any]:
+        assert state.is_select
+        candidates = state.invoke_statement().freeze()
+        with review_sessions.begin() as other_tab:
+            assert (
+                classify_stale_review_queue_items(
+                    other_tab, learner_id=learner_id, now=first_marked_at
+                )
+                == 1
+            )
+        return candidates()
+
+    with review_sessions.begin() as review_tab:
+        event.listen(review_tab, "do_orm_execute", classify_after_candidate_read, once=True)
+        marked = classify_stale_review_queue_items(review_tab, learner_id=learner_id, now=now)
+
+    with review_sessions() as persisted:
+        classified = persisted.get(ReviewQueueItem, item.id)
+        assert classified is not None and classified.reason_code == "stale"
+        events = classified.decision_log["events"]
+        assert [(entry["rule"], entry["at"]) for entry in events] == [
+            ("mark-stale", first_marked_at.isoformat())
+        ]
+        schedule = persisted.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None and schedule.schedule_state == "stale"
+        assert schedule.updated_at.replace(tzinfo=now.tzinfo) == first_marked_at
+    assert marked == 0
+
+
 def test_completion_rechecks_item_after_concurrent_stale_classification(
     review_sessions: sessionmaker[Session],
 ) -> None:
