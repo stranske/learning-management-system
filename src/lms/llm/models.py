@@ -125,6 +125,33 @@ class LLMSession(Base):
     )
 
 
+class LLMUsageReceipt(Base):
+    """One persisted settlement from the LLM client wrapper (with or without a saved session)."""
+
+    __tablename__ = "llm_usage_receipts"
+    __table_args__ = (
+        CheckConstraint(
+            f"mode IN ({_sql_values(LLM_MODES)})",
+            name="llm_usage_receipt_mode_valid",
+        ),
+        CheckConstraint("cost_micro_usd >= 0", name="llm_usage_receipt_cost_non_negative"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    mode: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    settled_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        index=True,
+    )
+    cost_micro_usd: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    is_synthetic: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+
+
 class LearningInteractionSkill(Base):
     """Named learning-policy skill that can be audited across LLM turns."""
 

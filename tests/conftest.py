@@ -61,6 +61,20 @@ def pytest_configure(config: pytest.Config) -> None:
         cov_plugin.options.cov_fail_under = 0
 
 
+@pytest.fixture(autouse=True)
+def _stub_llm_usage_postgres_persistence(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    """Keep usage receipt I/O off the runtime Postgres URL in unit/API tests."""
+    if "llm_usage_persistence" in request.keywords:
+        return
+
+    from lms.llm import usage_accounting
+
+    monkeypatch.setattr(usage_accounting, "persist_settlement_receipt", lambda **_kwargs: None)
+    monkeypatch.setattr(usage_accounting, "log_closed_day_summary", lambda _closed_day: None)
+
+
 @pytest.fixture
 def db_session() -> Generator[Session]:
     """Provide an isolated SQLAlchemy session for model-level tests."""

@@ -56,7 +56,12 @@ from lms.feedback.models import (
 )
 from lms.graphs.models import KnowledgeEdge, KnowledgeNode
 from lms.learners.models import Learner, LearnerReflection, LearningGoal, learning_goal_nodes
-from lms.llm.models import LearningInteractionSkill, LLMFeedbackEvent, LLMSession
+from lms.llm.models import (
+    LearningInteractionSkill,
+    LLMFeedbackEvent,
+    LLMSession,
+    LLMUsageReceipt,
+)
 from lms.llm.proposals import LLMProposal
 from lms.maintenance.models import DraftRejection, GradeDispute, MaintenanceItem
 from lms.prompts.models import (
@@ -90,6 +95,7 @@ MODEL_BY_TYPE = {
     "PromptVersionSourceSnapshot": PromptVersionSourceSnapshot,
     "PromptDriftAcknowledgement": PromptDriftAcknowledgement,
     "LLMSession": LLMSession,
+    "LLMUsageReceipt": LLMUsageReceipt,
     "Attempt": Attempt,
     "EvidenceRecord": EvidenceRecord,
     "Competency": Competency,
@@ -220,6 +226,7 @@ EXPORT_ORDER = (
     PromptVersionSourceSnapshot,
     PromptDriftAcknowledgement,
     LLMSession,
+    LLMUsageReceipt,
     Attempt,
     EvidenceRecord,
     Competency,

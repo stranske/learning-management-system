@@ -33,13 +33,13 @@ from lms.importers.csv_graph import (
 )
 from lms.importers.markdown import import_markdown_notes
 from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
-from lms.llm.budgets import DailyBudgetTracker
-from lms.llm.client import LLMClient
 from lms.llm.config import DEFAULT_MODE_MODELS, load_llm_config_from_env, load_runtime_llm_config
 from lms.llm.eval_sets import EvalSetError, load_eval_set, replay_eval_set
 from lms.llm.models import TRACE_CLASSES
 from lms.llm.providers import build_default_providers
+from lms.llm.runtime import build_persisted_llm_client
 from lms.llm.trace_retention import sweep_expired_traces
+from lms.llm.usage_accounting import format_daily_summary_lines, summarize_receipts_for_day
 from lms.research_registry import ResearchRegistryError, load_registry
 from lms.settings import get_settings
 from lms.sources.repository import scan_source_references
@@ -246,6 +246,15 @@ def main() -> None:
     llm_subparsers.add_parser(
         "sweep-traces",
         help="expire ephemeral/formative LLM trace summaries past their retention window",
+    )
+    usage_parser = llm_subparsers.add_parser(
+        "usage",
+        help="read persisted per-mode LLM settlement totals (includes sessionless charges)",
+    )
+    usage_parser.add_argument(
+        "--day",
+        default=None,
+        help="UTC completion day to report (YYYY-MM-DD; default: today)",
     )
 
     import_parser = subparsers.add_parser(
@@ -531,14 +540,7 @@ def main() -> None:
                 providers=providers,
                 defaults={**DEFAULT_MODE_MODELS, "authoring-assist": authoring_model},
             )
-            client = LLMClient(
-                config=config,
-                providers=providers,
-                budget=DailyBudgetTracker(
-                    mode_caps_micro_usd=config.per_mode_daily_cap_micro_usd,
-                    global_cap_micro_usd=config.global_daily_cap_micro_usd,
-                ),
-            )
+            client = build_persisted_llm_client(config=config, providers=providers)
             draft = ProposalDraft(
                 related_node_title=args.related_node_title,
                 related_node_knowledge_type=args.related_node_knowledge_type,
@@ -592,14 +594,7 @@ def main() -> None:
             api_key = get_settings().anthropic_api_key
             providers, default_provider = build_default_providers(anthropic_api_key=api_key)
             config = load_runtime_llm_config(default_provider=default_provider, providers=providers)
-            client = LLMClient(
-                config=config,
-                providers=providers,
-                budget=DailyBudgetTracker(
-                    mode_caps_micro_usd=config.per_mode_daily_cap_micro_usd,
-                    global_cap_micro_usd=config.global_daily_cap_micro_usd,
-                ),
-            )
+            client = build_persisted_llm_client(config=config, providers=providers)
             outcomes = replay_eval_set(client, entries)
             passed = sum(1 for outcome in outcomes if outcome.passed)
             print(f"replayed: {len(outcomes)} entries, {passed} passed")
@@ -620,6 +615,15 @@ def main() -> None:
                 swept = 0 if class_counts is None else class_counts.swept
                 kept = 0 if class_counts is None else class_counts.kept
                 print(f"{trace_class}: swept={swept} kept={kept}")
+            return
+        if args.llm_command == "usage":
+            from datetime import date
+
+            day = date.fromisoformat(args.day) if args.day is not None else utc_now().date()
+            with session_scope() as session:
+                by_mode = summarize_receipts_for_day(session, day)
+            for line in format_daily_summary_lines(day, by_mode):
+                print(line)
             return
         llm_parser.error("llm requires a subcommand")
     if args.command == "import-notes":

@@ -9,8 +9,10 @@ one-line change.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
 from lms.llm.budgets import DailyBudgetTracker
@@ -26,6 +28,8 @@ from lms.llm.interaction_policy import CoachingIntensity, citation_present
 from lms.llm.models import COACHING_INTENSITIES, LLM_MODES, TRACE_CLASSES, LLMSession
 from lms.llm.providers import ProviderAdapter, ProviderResponse
 from lms.llm.redaction import RedactionResult, redact_pii
+
+_LOGGER = logging.getLogger(__name__)
 
 _EPHEMERAL_DEMOTION_THRESHOLD = 0.5
 
@@ -71,6 +75,7 @@ class LLMClient:
     budget: DailyBudgetTracker
     redactor: Callable[[str], RedactionResult] = redact_pii
     trace_exporter: Callable[[LLMSession, str], None] | None = None
+    usage_recorder: Callable[[str, datetime, int, bool], None] | None = None
 
     def complete(
         self,
@@ -127,11 +132,23 @@ class LLMClient:
         except BaseException:
             # The adapter reported no charge. Count the attempt and refund the
             # reservation so the failure does not consume the cap.
-            self.budget.release(reservation, provider_called=True)
+            settled_at = self.budget.release(reservation, provider_called=True)
+            self._record_usage_settlement(
+                mode=mode,
+                settled_at=settled_at,
+                cost_micro_usd=0,
+                provider_name=provider.name,
+            )
             raise
         # Reconcile the optimistic reservation down (or up) to actual cost.
         settled_at = self.budget.commit(
             reservation, provider_response.cost_micro_usd, provider_called=True
+        )
+        self._record_usage_settlement(
+            mode=mode,
+            settled_at=settled_at,
+            cost_micro_usd=provider_response.cost_micro_usd,
+            provider_name=provider_response.provider,
         )
 
         text = provider_response.text
@@ -279,6 +296,22 @@ class LLMClient:
         if self.config.force_fake_provider:
             return "fake"
         return model_provider
+
+    def _record_usage_settlement(
+        self,
+        *,
+        mode: str,
+        settled_at: datetime,
+        cost_micro_usd: int,
+        provider_name: str,
+    ) -> None:
+        if self.usage_recorder is None:
+            return
+        is_synthetic = self.config.force_fake_provider or provider_name == "fake"
+        try:
+            self.usage_recorder(mode, settled_at, cost_micro_usd, is_synthetic)
+        except Exception:
+            _LOGGER.exception("failed to persist LLM usage settlement receipt")
 
     @staticmethod
     def _estimate_cost(provider: ProviderAdapter, *, prompt: str, max_tokens: int | None) -> int:

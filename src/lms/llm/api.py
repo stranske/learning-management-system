@@ -18,7 +18,6 @@ from lms.feedback.models import FeedbackRecord
 from lms.learners.identity import CurrentUserDep, require_learner_ownership, resolve_learner_id
 from lms.learners.models import LearningGoal
 from lms.llm.authoring_assist import ProposalDraft, propose_authoring_drafts
-from lms.llm.budgets import DailyBudgetTracker
 from lms.llm.client import LLMClient
 from lms.llm.config import DEFAULT_MODE_MODELS, load_runtime_llm_config
 from lms.llm.exceptions import SourceConstraintViolation
@@ -35,6 +34,7 @@ from lms.llm.models import (
     TraceClassName,
 )
 from lms.llm.providers import build_default_providers
+from lms.llm.runtime import build_persisted_llm_client
 from lms.llm.study_coach_context import (
     ResolvedStudyCoachPrompt,
     StudyCoachContextError,
@@ -202,18 +202,7 @@ def _default_client() -> LLMClient:
         providers=providers,
         defaults=dict.fromkeys(DEFAULT_MODE_MODELS, default_model),
     )
-    return LLMClient(
-        config=config,
-        providers=providers,
-        budget=DailyBudgetTracker(
-            # Honor LLM_DAILY_CAP_MICRO_USD (preferred) or LLM_DAILY_BUDGET_USD
-            # instead of a hardcoded ceiling. The shared loader also resolves
-            # LLM_MODE_DAILY_CAPS_MICRO_USD for web and CLI callers. Without a
-            # global override, the LLMConfig default is $0.20/day.
-            mode_caps_micro_usd=config.per_mode_daily_cap_micro_usd,
-            global_cap_micro_usd=config.global_daily_cap_micro_usd,
-        ),
-    )
+    return build_persisted_llm_client(config=config, providers=providers)
 
 
 class AuthoringAssistProposeRequest(BaseModel):

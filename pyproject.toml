@@ -127,6 +127,7 @@ addopts = "-v --cov=lms --cov-report=term-missing --cov-report=xml"
 pythonpath = ["src"]
 markers = [
     "slow: integration-style tests excluded from default keepalive verification lanes",
+    "llm_usage_persistence: exercises LLM usage receipt persistence against a test DB session",
 ]
 
 [tool.coverage.run]

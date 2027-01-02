@@ -672,6 +672,61 @@ def test_replay_eval_uses_environment_llm_config(
     assert "replayed: 1 entries, 1 passed" in capsys.readouterr().out
 
 
+@pytest.mark.llm_usage_persistence
+def test_llm_usage_readout_matches_persisted_receipts(
+    db_session: object,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+    from datetime import UTC, datetime
+
+    from lms.llm import usage_accounting
+    from lms.llm.config import LLMConfig
+    from lms.llm.models import LLM_MODES
+    from lms.llm.providers import FakeProvider
+    from lms.llm.runtime import build_daily_budget_tracker, build_persisted_llm_client
+    from lms.llm.usage_accounting import format_daily_summary_lines, summarize_receipts_for_day
+
+    @contextmanager
+    def test_scope():
+        try:
+            yield db_session
+            db_session.commit()
+        except Exception:
+            db_session.rollback()
+            raise
+
+    monkeypatch.setattr(usage_accounting, "session_scope", test_scope)
+    monkeypatch.setattr(lms_main, "session_scope", test_scope)
+    day = datetime(2026, 9, 21, 10, 0, tzinfo=UTC)
+    now = [day]
+    config = LLMConfig(
+        mode_models=dict.fromkeys(LLM_MODES, "fake-haiku"),
+        global_daily_cap_micro_usd=100_000,
+        default_provider="fake",
+    )
+    client = build_persisted_llm_client(
+        config=config,
+        providers={"fake": FakeProvider(responder=lambda *_args: "cli-ok")},
+        budget=build_daily_budget_tracker(
+            mode_caps_micro_usd={},
+            global_cap_micro_usd=100_000,
+            _clock=lambda: now[0],
+        ),
+    )
+    client.complete(mode="study-coach", prompt="cli coach", trace_class="formative")
+    expected = format_daily_summary_lines(
+        day.date(), summarize_receipts_for_day(db_session, day.date())
+    )
+    monkeypatch.setattr("sys.argv", ["lms", "llm", "usage", "--day", day.date().isoformat()])
+
+    lms_main.main()
+
+    output = capsys.readouterr().out.strip().splitlines()
+    assert output == expected
+
+
 def test_sweep_traces_prints_per_class_counts_on_empty_database(
     db_session: object,
     monkeypatch: pytest.MonkeyPatch,
