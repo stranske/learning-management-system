@@ -24,6 +24,7 @@ from lms.learners.identity import require_learner_ownership
 from lms.learners.models import Learner
 from lms.scheduling.api import (
     complete_review_queue_item_route,
+    list_review_queue_route,
     re_engage_stale_review_queue_item_route,
     retire_stale_review_queue_item_route,
 )
@@ -34,6 +35,7 @@ from lms.scheduling.repository import (
     re_engage_stale_review_queue_item,
     retire_stale_review_queue_item,
 )
+from lms.scheduling.schemas import OwnershipScope
 from lms.scheduling.service import (
     ReviewQueueOverview,
     SchedulerSettings,
@@ -194,6 +196,7 @@ def test_stale_item_updates_linked_review_schedule(db_session: Session) -> None:
     assert schedule.reason_code == "stale"
 
 
+@pytest.mark.parametrize("scope", ["personal", "institutional"])
 @pytest.mark.parametrize("preload_item", [False, True], ids=["fresh-session", "cached-item"])
 @pytest.mark.parametrize(
     ("daily_cap", "expected_returned"), [(1, 0), (2, 1)], ids=["cap-filled", "one-slot-left"]
@@ -202,6 +205,7 @@ def test_stale_classification_preserves_concurrent_completion(
     review_sessions: sessionmaker[Session],
     monkeypatch: pytest.MonkeyPatch,
     preload_item: bool,
+    scope: OwnershipScope,
     daily_cap: int,
     expected_returned: int,
 ) -> None:
@@ -216,7 +220,7 @@ def test_stale_classification_preserves_concurrent_completion(
     user = User(id="learner-tab", username="learner-tab", display_name="Learner")
     with review_sessions.begin() as setup:
         setup.add_all([user, Learner(id=learner_id, user=user, display_name="Learner")])
-        add_knowledge_nodes(setup, "old", "still-pending", "fresh")
+        add_knowledge_nodes(setup, "old", "still-pending", "fresh", scope=scope)
         old = seed_new_learning_item(
             setup, learner_id=learner_id, knowledge_node_id="old", now=paused_at
         )
@@ -256,7 +260,9 @@ def test_stale_classification_preserves_concurrent_completion(
             cached = review_tab.get(ReviewQueueItem, old.id)
             assert cached is not None and cached.status == "pending"
         event.listen(review_tab, "do_orm_execute", complete_after_candidate_read, once=True)
-        html = learner_reviews_app_route(review_tab, learner_id, daily_cap=daily_cap)
+        html = learner_reviews_app_route(
+            review_tab, learner_id, daily_cap=daily_cap, ownership_scope=scope
+        )
 
     with review_sessions() as persisted:
         item = persisted.get(ReviewQueueItem, old.id)
@@ -288,7 +294,7 @@ def test_stale_classification_preserves_concurrent_completion(
             count_review_completions_for_scope_on_local_day(
                 persisted,
                 learner_id=learner_id,
-                scope="personal",
+                scope=scope,
                 day_start_utc=start_of_day,
                 day_end_utc=start_of_day + timedelta(days=1),
             )
@@ -516,6 +522,7 @@ def test_stale_resolution_preserves_first_committed_action(
     """Both API requests return the committed outcome and preserve its audit event."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
+    monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: now)
     old_due_at = now - timedelta(days=90)
     learner_id = "learner-stale-race"
     learner_user = User(id="learner-user", username="learner-user", display_name="Learner")
@@ -524,9 +531,12 @@ def test_stale_resolution_preserves_first_committed_action(
         setup.add_all(
             [learner_user, Learner(id=learner_id, user=learner_user, display_name="Learner")]
         )
-        add_knowledge_nodes(setup, "old")
+        add_knowledge_nodes(setup, "old", "fresh")
         item = seed_new_learning_item(
             setup, learner_id=learner_id, knowledge_node_id="old", now=old_due_at
+        )
+        fresh = seed_new_learning_item(
+            setup, learner_id=learner_id, knowledge_node_id="fresh", now=now
         )
         assert mark_stale_queue_items(setup, learner_id=learner_id, now=now) == 1
         stale_log = item.decision_log
@@ -594,6 +604,14 @@ def test_stale_resolution_preserves_first_committed_action(
         assert schedule.updated_at.replace(tzinfo=now.tzinfo) == now
         assert (result.status, result.reason_code) == (status, reason)
         assert result.decision_log == resolved.decision_log
+
+    with review_sessions() as reload_tab:
+        queue = list_review_queue_route(
+            learner_id, reload_tab, learner_user, auth_settings, daily_cap=2
+        )
+        expected_ids = {fresh.id} if retire_first else {fresh.id, item.id}
+        assert queue.backlog_total == queue.returned_count == len(expected_ids)
+        assert {entry.id for entry in queue.items} == expected_ids
 
 
 @pytest.mark.parametrize("retire_first", [True, False], ids=["retire-wins", "re-engage-wins"])
