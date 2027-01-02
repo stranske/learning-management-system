@@ -20,8 +20,13 @@ from sqlalchemy.orm import ORMExecuteState, Session, sessionmaker
 
 from lms.auth.models import User, utc_now
 from lms.db.base import Base
+from lms.learners.identity import require_learner_ownership
 from lms.learners.models import Learner
-from lms.scheduling.api import complete_review_queue_item_route
+from lms.scheduling.api import (
+    complete_review_queue_item_route,
+    re_engage_stale_review_queue_item_route,
+    retire_stale_review_queue_item_route,
+)
 from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
     complete_review_queue_item,
@@ -465,12 +470,17 @@ def test_stale_re_engage_and_retire_update_schedules_without_successful_review(
 def test_stale_resolution_preserves_first_committed_action(
     review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, retire_first: bool
 ) -> None:
-    """Overlapping requests preserve the first action's schedule and audit event."""
+    """Both API requests return the committed outcome and preserve its audit event."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
     old_due_at = now - timedelta(days=90)
     learner_id = "learner-stale-race"
+    learner_user = User(id="learner-user", username="learner-user", display_name="Learner")
+    auth_settings = Settings(auth_required=True)
     with review_sessions.begin() as setup:
+        setup.add_all(
+            [learner_user, Learner(id=learner_id, user=learner_user, display_name="Learner")]
+        )
         add_knowledge_nodes(setup, "old")
         item = seed_new_learning_item(
             setup, learner_id=learner_id, knowledge_node_id="old", now=old_due_at
@@ -479,25 +489,43 @@ def test_stale_resolution_preserves_first_committed_action(
         stale_log = item.decision_log
 
     if retire_first:
-        first, second = retire_stale_review_queue_item, re_engage_stale_review_queue_item
+        first, second = (
+            retire_stale_review_queue_item_route,
+            re_engage_stale_review_queue_item_route,
+        )
         status, reason, schedule_state = "skipped", "stale", "skipped"
         expected_due_at = old_due_at
         action_event = {"rule": "stale-retired", "previous_status": "pending"}
     else:
-        first, second = re_engage_stale_review_queue_item, retire_stale_review_queue_item
+        first, second = (
+            re_engage_stale_review_queue_item_route,
+            retire_stale_review_queue_item_route,
+        )
         status, reason, schedule_state = "pending", "new-learning", "scheduled"
         expected_due_at = now
         action_event = {"rule": "stale-re-engage", "restored_reason_code": "new-learning"}
 
-    with review_sessions.begin() as later_tab:
-        # The route loads the item for its ownership check before applying the action.
-        cached = later_tab.get(ReviewQueueItem, item.id)
-        assert cached is not None and cached.status == "pending" and cached.reason_code == "stale"
-        with review_sessions.begin() as first_tab:
-            winner = first(first_tab, review_queue_item_id=item.id, actor_id="first-tab")
-            assert winner is not None and (winner.status, winner.reason_code) == (status, reason)
-        monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now + timedelta(minutes=1))
-        result = second(later_tab, review_queue_item_id=item.id, actor_id="later-tab")
+    def commit_first_action_after_read(
+        session: Session, *, user: User, settings: Settings, learner_id: str
+    ) -> str:
+        owner = require_learner_ownership(
+            session, user=user, settings=settings, learner_id=learner_id
+        )
+        if session is later_tab:
+            # The later request has already loaded the stale row for its ownership check.
+            with review_sessions() as first_tab:
+                winner = first(item.id, first_tab, user, settings)
+                assert (winner.status, winner.reason_code) == (status, reason)
+            monkeypatch.setattr(
+                "lms.scheduling.repository.utc_now", lambda: now + timedelta(minutes=1)
+            )
+        return owner
+
+    with review_sessions() as later_tab:
+        monkeypatch.setattr(
+            "lms.scheduling.api.require_learner_ownership", commit_first_action_after_read
+        )
+        result = second(item.id, later_tab, learner_user, auth_settings)
 
     with review_sessions() as persisted:
         resolved = persisted.get(ReviewQueueItem, item.id)
@@ -506,7 +534,7 @@ def test_stale_resolution_preserves_first_committed_action(
             **stale_log,
             "events": [
                 *stale_log["events"],
-                {**action_event, "actor_id": "first-tab", "at": now.isoformat()},
+                {**action_event, "actor_id": learner_user.id, "at": now.isoformat()},
             ],
         }
         assert resolved.status == status
@@ -521,7 +549,8 @@ def test_stale_resolution_preserves_first_committed_action(
         assert schedule.reason_code == reason
         assert schedule.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
         assert schedule.updated_at.replace(tzinfo=now.tzinfo) == now
-        assert result is not None and (result.status, result.reason_code) == (status, reason)
+        assert (result.status, result.reason_code) == (status, reason)
+        assert result.decision_log == resolved.decision_log
 
 
 @pytest.mark.parametrize("retire_first", [True, False], ids=["retire-wins", "re-engage-wins"])
