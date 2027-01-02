@@ -85,9 +85,8 @@ produces.
 ## Running
 
 ```bash
-PYTHONHASHSEED=0 pytest tests/baseline/                       # full suite
-pytest tests/baseline/test_golden.py --force-regen            # re-bless after an intended change
-BASELINE_REFRESH_REPORT=1 pytest tests/baseline/test_coverage_manifest.py  # refresh report
+PYTHONHASHSEED=0 pytest tests/baseline/ --no-cov     # full baseline suite
+pytest tests/baseline/test_golden.py --force-regen  # re-bless after an intended change
 ```
 
 ### Coverage report measurement basis
@@ -112,11 +111,12 @@ modifying the committed file).
   `baseline_kit`'s optional `read_keys` counter for adapters that instrument
   runtime parameter reads; this adapter does not populate `read_keys`, so `0` is
   distinct from test coverage and does not indicate unexercised inputs.
-- **Refreshing the report:** After an intentional catalog or adapter metric
-  change, regenerate the committed file with:
+After an intentional catalog or adapter metric change, regenerate the committed
+file using the focused test below. The `--no-cov` flag keeps the repository-wide
+Python coverage check out of this baseline-only run.
 
 ```bash
-BASELINE_REFRESH_REPORT=1 pytest tests/baseline/test_coverage_manifest.py
+BASELINE_REFRESH_REPORT=1 pytest tests/baseline/test_coverage_manifest.py --no-cov
 ```
 
 ## Invariants enforced

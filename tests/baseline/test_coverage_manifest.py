@@ -19,6 +19,9 @@ from . import adapter
 from .conftest import CATALOG_PATH, REPO_ROOT
 
 REPORT_PATH = REPO_ROOT / "docs" / "reports" / "baseline-coverage.md"
+REPORT_REFRESH_COMMAND = (
+    "BASELINE_REFRESH_REPORT=1 pytest tests/baseline/test_coverage_manifest.py --no-cov"
+)
 
 
 @dataclass(frozen=True)
@@ -74,10 +77,7 @@ class _LmsCoverageManifest:
                 "for FSRS-included outcomes, paired with `reset_iff_remediation` and "
                 "`excluded_has_no_due`)."
             ),
-            (
-                "- **Refreshing this report:** Run "
-                "`BASELINE_REFRESH_REPORT=1 pytest tests/baseline/test_coverage_manifest.py`."
-            ),
+            f"- **Refreshing this report:** Run `{REPORT_REFRESH_COMMAND}`.",
         ]
         return base + "\n" + "\n".join(notes) + "\n"
 
@@ -118,26 +118,25 @@ def test_priority_metrics_covered() -> None:
 
 
 def test_emit_coverage_report(tmp_path: Path) -> None:
-    m = _build_manifest()
+    expected = _build_manifest().to_markdown()
     report_path = (
         REPORT_PATH
         if os.environ.get("BASELINE_REFRESH_REPORT") == "1"
         else tmp_path / "baseline-coverage.md"
     )
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(m.to_markdown(), encoding="utf-8")
-    assert report_path.exists()
+    report_path.write_text(expected, encoding="utf-8")
+    assert report_path.read_text(encoding="utf-8") == expected
 
 
 def test_committed_coverage_report_matches_manifest() -> None:
     expected = _build_manifest().to_markdown()
     assert REPORT_PATH.exists(), (
         f"Committed coverage report is missing: {REPORT_PATH}. "
-        "Refresh it with: BASELINE_REFRESH_REPORT=1 pytest tests/baseline/test_coverage_manifest.py"
+        f"Refresh it with {REPORT_REFRESH_COMMAND}"
     )
     actual = REPORT_PATH.read_text(encoding="utf-8")
     assert actual == expected, (
         f"{REPORT_PATH} is out of date with the current baseline manifest.\n"
-        "Refresh it with:\n"
-        "  BASELINE_REFRESH_REPORT=1 pytest tests/baseline/test_coverage_manifest.py"
+        f"Refresh it with {REPORT_REFRESH_COMMAND}"
     )
