@@ -11,8 +11,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+import pytest
 from baseline_kit import CoverageManifest, load_catalog
 
 from . import adapter
@@ -124,26 +126,33 @@ def test_transfer_metrics_are_prioritized() -> None:
     assert not missing, f"Transfer metrics missing from priority_metrics: {sorted(missing)}"
 
 
-def test_emit_coverage_report(tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def report_markdown() -> str:
+    """Refresh the committed report on request before any report checks run."""
     expected = _build_manifest().to_markdown()
-    report_path = (
-        REPORT_PATH
-        if os.environ.get("BASELINE_REFRESH_REPORT") == "1"
-        else tmp_path / "baseline-coverage.md"
-    )
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text(expected, encoding="utf-8")
-    assert report_path.read_text(encoding="utf-8") == expected
+    if os.environ.get("BASELINE_REFRESH_REPORT") == "1":
+        REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
+        # Publish the complete file in one step so parallel workers can read it.
+        with TemporaryDirectory(dir=REPORT_PATH.parent) as directory:
+            staged_report = Path(directory) / REPORT_PATH.name
+            staged_report.write_text(expected, encoding="utf-8")
+            staged_report.replace(REPORT_PATH)
+    return expected
 
 
-def test_committed_coverage_report_matches_manifest() -> None:
-    expected = _build_manifest().to_markdown()
+def test_emit_coverage_report(tmp_path: Path, report_markdown: str) -> None:
+    report_path = tmp_path / REPORT_PATH.name
+    report_path.write_text(report_markdown, encoding="utf-8")
+    assert report_path.read_text(encoding="utf-8") == report_markdown
+
+
+def test_committed_coverage_report_matches_manifest(report_markdown: str) -> None:
     assert REPORT_PATH.exists(), (
         f"Committed coverage report is missing: {REPORT_PATH}. "
         f"Refresh it with {REPORT_REFRESH_COMMAND}"
     )
     actual = REPORT_PATH.read_text(encoding="utf-8")
-    assert actual == expected, (
+    assert actual == report_markdown, (
         f"{REPORT_PATH} is out of date with the current baseline manifest.\n"
         f"Refresh it with {REPORT_REFRESH_COMMAND}"
     )
