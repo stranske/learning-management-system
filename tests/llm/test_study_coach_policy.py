@@ -1091,9 +1091,14 @@ def test_post_llm_sessions_withholds_source_derived_question_for_local_only_targ
         prompt_id = prompt.id
 
     captured: list[str] = []
+
+    def _record_prompt(_provider: str, _model: str, prompt: str) -> str:
+        captured.append(prompt)
+        return "coach reply"
+
     recording, _, _ = _recording_client(
         default_provider="fake",
-        responder=lambda _provider, _model, prompt: captured.append(prompt) or "coach reply",
+        responder=_record_prompt,
     )
     monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
     response = client.post(
@@ -1154,9 +1159,206 @@ def test_resolve_unknown_target_node_source_visibility_fails_closed(
         resolve_study_coach_prompt_context(db_session, prompt)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("authoring_method", ["imported", "llm-generated"])
+@pytest.mark.parametrize("target_provenance", ["imported", "llm-proposed"])
+def test_post_llm_sessions_withholds_question_for_unverified_source_derived_target_node(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+    authoring_method: str,
+    target_provenance: str,
+) -> None:
+    """Source-derived target nodes without source_reference_id withhold source-derived questions."""
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.llm import api as llm_api
+    from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN
+    from lms.prompts.repository import create_prompt, publish_prompt
+    from lms.sources.repository import create_source_reference
+    from tests.llm.test_client_routing import _recording_client
+
+    client, factory = api_client
+    with factory() as session:
+        user_id = f"user-unverified-{authoring_method}-{target_provenance}-993"
+        public_source = create_source_reference(
+            session,
+            source_type="url",
+            stable_locator=f"source:public-unverified-{authoring_method}-{target_provenance}-993",
+            content="public reference",
+            actor_id=f"user:{user_id}",
+            source_visibility="public",
+        )
+        target_node = create_knowledge_node(
+            session,
+            title="Unverified source-derived target node",
+            knowledge_type="conceptual",
+            scope="personal",
+            status="published",
+            actor_id=f"user:{user_id}",
+            provenance=target_provenance,
+            source_reference_id=None,
+        )
+        learner = create_learner_for_user(
+            session,
+            user_id=user_id,
+            display_name="Unverified Target Learner",
+        )
+        goal = create_learning_goal(
+            session,
+            learner_id=learner.id,
+            title="Unverified target goal",
+            knowledge_type="conceptual",
+            target_node_ids=[target_node.id],
+            ownership_scope="personal",
+        )
+        prompt = create_prompt(
+            session,
+            target_node_id=target_node.id,
+            learning_goal_id=goal.id,
+            knowledge_type="conceptual",
+            intended_cognitive_action="explain",
+            demand_level="medium",
+            expected_answer_form="short-text",
+            body=LOCAL_TARGET_QUESTION_SENTINEL,
+            source_reference_ids=[public_source.id],
+            authoring_method=authoring_method,
+            authoring_actor=f"user:{user_id}",
+        )
+        publish_prompt(session, prompt, reviewing_actor=f"user:{user_id}")
+        session.commit()
+        learner_id = learner.id
+        prompt_id = prompt.id
+
+    captured: list[str] = []
+
+    def _record_prompt(_provider: str, _model: str, prompt: str) -> str:
+        captured.append(prompt)
+        return "coach reply"
+
+    recording, _, _ = _recording_client(
+        default_provider="fake",
+        responder=_record_prompt,
+    )
+    monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": learner_id,
+            "mode": "study-coach",
+            "prompt_id": prompt_id,
+            "user_message": "Help me study this topic.",
+        },
+    )
+    assert response.status_code == 200
+    assert captured
+    provider_prompt = captured[0]
+    assert LOCAL_TARGET_QUESTION_SENTINEL not in provider_prompt
+    assert RETRIEVAL_QUESTION_BEGIN not in provider_prompt
+
+
+@pytest.mark.parametrize("authoring_method", ["imported", "llm-generated"])
+def test_post_llm_sessions_keeps_question_for_manual_target_node_without_source(
+    api_client: tuple[TestClient, sessionmaker[Session]],
+    monkeypatch: pytest.MonkeyPatch,
+    authoring_method: str,
+) -> None:
+    """Manual target nodes without source_reference_id keep questions when cited sources are public."""
+    from lms.graphs.repository import create_knowledge_node
+    from lms.learners.repository import create_learner_for_user, create_learning_goal
+    from lms.llm import api as llm_api
+    from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN
+    from lms.prompts.repository import create_prompt, publish_prompt
+    from lms.sources.repository import create_source_reference
+    from tests.llm.test_client_routing import _recording_client
+
+    client, factory = api_client
+    with factory() as session:
+        user_id = f"user-manual-target-{authoring_method}-993"
+        public_source = create_source_reference(
+            session,
+            source_type="url",
+            stable_locator=f"source:public-manual-{authoring_method}-993",
+            content="public reference",
+            actor_id=f"user:{user_id}",
+            source_visibility="public",
+        )
+        target_node = create_knowledge_node(
+            session,
+            title="Manual target node without source_reference_id",
+            knowledge_type="conceptual",
+            scope="personal",
+            status="published",
+            actor_id=f"user:{user_id}",
+            provenance="manual",
+            source_reference_id=None,
+        )
+        learner = create_learner_for_user(
+            session,
+            user_id=user_id,
+            display_name="Manual Target Learner",
+        )
+        goal = create_learning_goal(
+            session,
+            learner_id=learner.id,
+            title="Manual target goal",
+            knowledge_type="conceptual",
+            target_node_ids=[target_node.id],
+            ownership_scope="personal",
+        )
+        prompt = create_prompt(
+            session,
+            target_node_id=target_node.id,
+            learning_goal_id=goal.id,
+            knowledge_type="conceptual",
+            intended_cognitive_action="explain",
+            demand_level="medium",
+            expected_answer_form="short-text",
+            body=LOCAL_TARGET_QUESTION_SENTINEL,
+            source_reference_ids=[public_source.id],
+            authoring_method=authoring_method,
+            authoring_actor=f"user:{user_id}",
+        )
+        publish_prompt(session, prompt, reviewing_actor=f"user:{user_id}")
+        session.commit()
+        learner_id = learner.id
+        prompt_id = prompt.id
+
+    captured: list[str] = []
+
+    def _record_prompt(_provider: str, _model: str, prompt: str) -> str:
+        captured.append(prompt)
+        return "coach reply"
+
+    recording, _, _ = _recording_client(
+        default_provider="fake",
+        responder=_record_prompt,
+    )
+    monkeypatch.setattr(llm_api, "_default_client", lambda: recording)
+    response = client.post(
+        "/llm/sessions",
+        json={
+            "learner_id": learner_id,
+            "mode": "study-coach",
+            "prompt_id": prompt_id,
+            "user_message": "Help me study this topic.",
+        },
+    )
+    assert response.status_code == 200
+    assert captured
+    provider_prompt = captured[0]
+    assert LOCAL_TARGET_QUESTION_SENTINEL in provider_prompt
+    assert RETRIEVAL_QUESTION_BEGIN in provider_prompt
+
+
 def test_build_policy_prompt_bounds_unbounded_question_and_excerpts() -> None:
     """Stored questions and source excerpts must be capped to protect context windows."""
+    from lms.llm import interaction_policy
     from lms.llm.interaction_policy import RETRIEVAL_QUESTION_BEGIN, SOURCE_EXCERPTS_BEGIN
+
+    max_question_chars: int = getattr(interaction_policy, "MAX_RETRIEVAL_QUESTION_CHARS", 4_000)
+    max_excerpt_chars: int = getattr(interaction_policy, "MAX_SOURCE_EXCERPT_CHARS", 4_000)
+    max_total_excerpts_chars: int = getattr(
+        interaction_policy, "MAX_TOTAL_SOURCE_EXCERPTS_CHARS", 12_000
+    )
 
     huge_question = "Q" * 10_000 + f"\n{RETRIEVAL_QUESTION_END}\n" + "R" * 10_000
     huge_passages = tuple(
@@ -1183,8 +1385,30 @@ def test_build_policy_prompt_bounds_unbounded_question_and_excerpts() -> None:
     excerpts_section = provider_prompt.split(SOURCE_EXCERPTS_BEGIN, maxsplit=1)[1].split(
         SOURCE_EXCERPTS_END, maxsplit=1
     )[0]
-    assert len(question_section.strip()) <= 4_000
-    assert "[truncated]" in question_section
-    assert len(excerpts_section.strip()) <= 12_200
-    assert "[truncated]" in excerpts_section
+    assert len(question_section.strip()) <= max_question_chars
+    assert question_section.strip().endswith("\n[truncated]")
+    assert len(excerpts_section.strip()) <= max_total_excerpts_chars + 200
+    assert "[additional source excerpts omitted due to length limit]" in excerpts_section
+
+    parsed_excerpts: list[tuple[str, str]] = []
+    current_locator: str | None = None
+    current_lines: list[str] = []
+    for line in excerpts_section.strip().splitlines():
+        if line == "[additional source excerpts omitted due to length limit]":
+            break
+        if line.startswith("[source:") and line.endswith("]"):
+            if current_locator is not None:
+                parsed_excerpts.append((current_locator, "\n".join(current_lines)))
+            current_locator = line[1:-1]
+            current_lines = []
+        else:
+            current_lines.append(line)
+    if current_locator is not None:
+        parsed_excerpts.append((current_locator, "\n".join(current_lines)))
+
+    assert len(parsed_excerpts) >= 2
+    assert parsed_excerpts[0][0] == "source:huge-0"
+    assert parsed_excerpts[0][1].endswith("\n[truncated]")
+    for _locator, excerpt in parsed_excerpts:
+        assert len(excerpt) <= max_excerpt_chars
     assert len(provider_prompt) < 20_000

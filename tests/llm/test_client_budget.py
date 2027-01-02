@@ -636,9 +636,11 @@ def test_estimate_cost_does_not_underprice_whitespace_free_or_multibyte_prompts(
     no_space_cost = LLMClient._estimate_cost(provider, prompt=long_no_space, max_tokens=1)
     assert no_space_cost >= (len(long_no_space) // 4) * 3 + 15
 
+    # Each '{"k":1},' repetition produces 8 regex chunks ({, ", k, ", :, 1, }, ,)
+    # across 500 repetitions = 4,000 chunks, exceeding the 1,000-token byte floor.
     dense_json = '{"k":1},' * 500
     json_cost = LLMClient._estimate_cost(provider, prompt=dense_json, max_tokens=1)
-    assert json_cost >= (len(dense_json) // 4) * 3 + 15
+    assert json_cost >= 4_000 * 3 + 15
 
     cjk_prompt = "学習" * 4_000
     cjk_cost = LLMClient._estimate_cost(provider, prompt=cjk_prompt, max_tokens=1)
