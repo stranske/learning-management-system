@@ -7,6 +7,7 @@ exercise the capped learner-visible queue after stale marking.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Generator
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import Result, create_engine, event, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import ORMExecuteState, Session, sessionmaker
 
 from lms.auth.models import utc_now
@@ -465,6 +467,71 @@ def test_stale_resolution_preserves_first_committed_action(
         assert events[-1]["actor_id"] == "first-tab"
         assert events[-1]["at"] == now.isoformat()
         assert result is not None and (result.status, result.reason_code) == (status, reason)
+
+
+@pytest.mark.parametrize("retire_first", [True, False], ids=["retire-wins", "re-engage-wins"])
+def test_stale_resolution_locks_before_transition_writes(
+    review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, retire_first: bool
+) -> None:
+    """The losing action must wait for the queue lock before changing anything."""
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: now)
+    old_due_at = now - timedelta(days=90)
+    learner_id = "learner-stale-lock"
+    with review_sessions.begin() as setup:
+        item = seed_new_learning_item(
+            setup, learner_id=learner_id, knowledge_node_id="old", now=old_due_at
+        )
+        assert mark_stale_queue_items(setup, learner_id=learner_id, now=now) == 1
+
+    if retire_first:
+        first, second = retire_stale_review_queue_item, re_engage_stale_review_queue_item
+        status, reason, schedule_state, rule = "skipped", "stale", "skipped", "stale-retired"
+        expected_due_at = old_due_at
+    else:
+        first, second = re_engage_stale_review_queue_item, retire_stale_review_queue_item
+        status, reason, schedule_state, rule = (
+            "pending",
+            "new-learning",
+            "scheduled",
+            "stale-re-engage",
+        )
+        expected_due_at = now
+
+    with review_sessions() as contender, review_sessions() as winner:
+        contender.connection().exec_driver_sql("PRAGMA busy_timeout = 25")
+        first(winner, review_queue_item_id=item.id, actor_id="winner")
+        with pytest.raises(OperationalError) as blocked:
+            second(contender, review_queue_item_id=item.id, actor_id="contender")
+
+        assert isinstance(blocked.value.orig, sqlite3.OperationalError)
+        assert blocked.value.orig.sqlite_errorcode == sqlite3.SQLITE_BUSY
+        statement = blocked.value.statement
+        assert statement is not None and statement.startswith(
+            "UPDATE review_queue_items SET updated_at=review_queue_items.updated_at WHERE "
+        ), "contention must occur at the locking UPDATE, before transition writes"
+        assert not contender.dirty
+        contender.rollback()
+        winner.commit()
+
+        result = second(contender, review_queue_item_id=item.id, actor_id="contender")
+        assert result is not None and (result.status, result.reason_code) == (status, reason)
+        contender.commit()
+
+    with review_sessions() as persisted:
+        resolved = persisted.get(ReviewQueueItem, item.id)
+        assert resolved is not None and (resolved.status, resolved.reason_code) == (status, reason)
+        assert resolved.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
+        schedule = persisted.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None
+        assert (schedule.schedule_state, schedule.reason_code) == (schedule_state, reason)
+        assert schedule.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
+        events = resolved.decision_log["events"]
+        assert [event["rule"] for event in events] == ["mark-stale", rule]
+        assert events[-1]["actor_id"] == "winner"
+        assert events[-1]["at"] == now.isoformat()
 
 
 def test_stale_re_engage_and_retire_are_idempotent(db_session: Session) -> None:
