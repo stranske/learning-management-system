@@ -23,6 +23,7 @@ from lms.db.base import Base
 from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
     complete_review_queue_item,
+    count_review_completions_for_scope_on_local_day,
     re_engage_stale_review_queue_item,
     retire_stale_review_queue_item,
 )
@@ -205,6 +206,7 @@ def test_stale_classification_preserves_concurrent_completion(
             now=now - timedelta(days=90),
         )
         seed_new_learning_item(setup, learner_id=learner_id, knowledge_node_id="fresh", now=now)
+        original_log = old.decision_log
 
     def complete_after_candidate_read(state: ORMExecuteState) -> Result[Any]:
         assert state.is_select
@@ -222,26 +224,38 @@ def test_stale_classification_preserves_concurrent_completion(
         event.listen(review_tab, "do_orm_execute", complete_after_candidate_read, once=True)
         html = learner_reviews_app_route(review_tab, learner_id, daily_cap=1)
 
-    assert "Backlog: <strong>2</strong>" in html
-    assert "No due review items." in html
-
     with review_sessions() as persisted:
         item = persisted.get(ReviewQueueItem, old.id)
         assert item is not None and item.status == "completed"
+        assert item.decision_log == {
+            **original_log,
+            "events": [
+                {
+                    "rule": "review-queue-complete",
+                    "at": now.isoformat(),
+                    "actor_id": "learner-tab",
+                    "previous_status": "pending",
+                }
+            ],
+        }
         assert item.reason_code == "new-learning"
-        assert item.decision_log["events"] == [
-            {
-                "rule": "review-queue-complete",
-                "at": now.isoformat(),
-                "actor_id": "learner-tab",
-                "previous_status": "pending",
-            }
-        ]
         schedule = persisted.scalar(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == old.id)
         )
         assert schedule is not None and schedule.schedule_state == "completed"
         assert schedule.reason_code == "new-learning"
+        assert schedule.updated_at.replace(tzinfo=now.tzinfo) == now
+        start_of_day = now.replace(hour=0)
+        assert (
+            count_review_completions_for_scope_on_local_day(
+                persisted,
+                learner_id=learner_id,
+                scope="personal",
+                day_start_utc=start_of_day,
+                day_end_utc=start_of_day + timedelta(days=1),
+            )
+            == 1
+        )
 
         pending = persisted.get(ReviewQueueItem, still_pending.id)
         assert (
@@ -251,6 +265,9 @@ def test_stale_classification_preserves_concurrent_completion(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == still_pending.id)
         )
         assert pending_schedule is not None and pending_schedule.schedule_state == "stale"
+
+    assert "Backlog: <strong>2</strong>" in html
+    assert "No due review items." in html
 
 
 def test_completion_rechecks_item_after_concurrent_stale_classification(
@@ -419,24 +436,23 @@ def test_stale_resolution_preserves_first_committed_action(
     old_due_at = now - timedelta(days=90)
     learner_id = "learner-stale-race"
     with review_sessions.begin() as setup:
+        add_knowledge_nodes(setup, "old")
         item = seed_new_learning_item(
             setup, learner_id=learner_id, knowledge_node_id="old", now=old_due_at
         )
         assert mark_stale_queue_items(setup, learner_id=learner_id, now=now) == 1
+        stale_log = item.decision_log
 
     if retire_first:
         first, second = retire_stale_review_queue_item, re_engage_stale_review_queue_item
-        status, reason, schedule_state, rule = "skipped", "stale", "skipped", "stale-retired"
+        status, reason, schedule_state = "skipped", "stale", "skipped"
         expected_due_at = old_due_at
+        action_event = {"rule": "stale-retired", "previous_status": "pending"}
     else:
         first, second = re_engage_stale_review_queue_item, retire_stale_review_queue_item
-        status, reason, schedule_state, rule = (
-            "pending",
-            "new-learning",
-            "scheduled",
-            "stale-re-engage",
-        )
+        status, reason, schedule_state = "pending", "new-learning", "scheduled"
         expected_due_at = now
+        action_event = {"rule": "stale-re-engage", "restored_reason_code": "new-learning"}
 
     with review_sessions.begin() as later_tab:
         # The route loads the item for its ownership check before applying the action.
@@ -449,6 +465,19 @@ def test_stale_resolution_preserves_first_committed_action(
         result = second(later_tab, review_queue_item_id=item.id, actor_id="later-tab")
 
     with review_sessions() as persisted:
+        resolved = persisted.get(ReviewQueueItem, item.id)
+        assert resolved is not None
+        assert resolved.decision_log == {
+            **stale_log,
+            "events": [
+                *stale_log["events"],
+                {**action_event, "actor_id": "first-tab", "at": now.isoformat()},
+            ],
+        }
+        assert resolved.status == status
+        assert resolved.reason_code == reason
+        assert resolved.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
+
         schedule = persisted.scalar(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
         )
@@ -456,16 +485,6 @@ def test_stale_resolution_preserves_first_committed_action(
         assert schedule.reason_code == reason
         assert schedule.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
         assert schedule.updated_at.replace(tzinfo=now.tzinfo) == now
-
-        resolved = persisted.get(ReviewQueueItem, item.id)
-        assert resolved is not None
-        assert resolved.status == status
-        assert resolved.reason_code == reason
-        assert resolved.due_at.replace(tzinfo=now.tzinfo) == expected_due_at
-        events = resolved.decision_log["events"]
-        assert [event["rule"] for event in events] == ["mark-stale", rule]
-        assert events[-1]["actor_id"] == "first-tab"
-        assert events[-1]["at"] == now.isoformat()
         assert result is not None and (result.status, result.reason_code) == (status, reason)
 
 
