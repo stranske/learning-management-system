@@ -47,6 +47,7 @@ from lms.scheduling.repository import (
     create_scheduler_decision,
     get_or_create_review_policy,
     list_remediation_triggers,
+    lock_review_queue_item,
 )
 from lms.scheduling.schemas import OwnershipScope
 
@@ -417,15 +418,20 @@ def mark_stale_queue_items(
         raise ValueError("stale_after_days must be at least 1")
     decision_now = now or utc_now()
     stale_before = decision_now - timedelta(days=stale_after_days)
-    items = list(
-        session.scalars(
-            _pending_queue_statement(learner_id=learner_id, scope=None).where(
-                ReviewQueueItem.due_at < stale_before,
-                ReviewQueueItem.reason_code.in_(("new-learning", "due-review", "overdue")),
-            )
-        )
+    eligible = (
+        ReviewQueueItem.learner_id == learner_id,
+        ReviewQueueItem.status == "pending",
+        ReviewQueueItem.due_at < stale_before,
+        ReviewQueueItem.reason_code.in_(("new-learning", "due-review", "overdue")),
     )
-    for item in items:
+    candidate_ids = list(
+        session.scalars(select(ReviewQueueItem.id).where(*eligible).order_by(ReviewQueueItem.id))
+    )
+    marked = 0
+    for item_id in candidate_ids:
+        item = lock_review_queue_item(session, item_id, *eligible)
+        if item is None:
+            continue
         original_reason_code = item.reason_code
         original_due_at = item.due_at
         item.reason_code = "stale"
@@ -451,8 +457,9 @@ def mark_stale_queue_items(
             schedule.schedule_state = "stale"
             schedule.reason_code = "stale"
             schedule.updated_at = decision_now
+        marked += 1
     session.flush()
-    return len(items)
+    return marked
 
 
 def classify_stale_review_queue_items(
