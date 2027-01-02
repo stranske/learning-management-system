@@ -18,8 +18,10 @@ from sqlalchemy import Result, create_engine, event, select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import ORMExecuteState, Session, sessionmaker
 
-from lms.auth.models import utc_now
+from lms.auth.models import User, utc_now
 from lms.db.base import Base
+from lms.learners.models import Learner
+from lms.scheduling.api import complete_review_queue_item_route
 from lms.scheduling.models import ReviewQueueItem, ReviewSchedule
 from lms.scheduling.repository import (
     complete_review_queue_item,
@@ -37,6 +39,7 @@ from lms.scheduling.service import (
     mark_stale_queue_items,
     seed_new_learning_item,
 )
+from lms.settings import Settings
 from lms.ui.api import learner_reviews_app_route
 from tests.knowledge_nodes import add_knowledge_nodes
 
@@ -196,7 +199,9 @@ def test_stale_classification_preserves_concurrent_completion(
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: completed_at)
     monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: now)
     learner_id = "learner-race"
+    user = User(id="learner-tab", username="learner-tab", display_name="Learner")
     with review_sessions.begin() as setup:
+        setup.add_all([user, Learner(id=learner_id, user=user, display_name="Learner")])
         add_knowledge_nodes(setup, "old", "still-pending", "fresh")
         old = seed_new_learning_item(
             setup, learner_id=learner_id, knowledge_node_id="old", now=now - timedelta(days=90)
@@ -213,11 +218,14 @@ def test_stale_classification_preserves_concurrent_completion(
     def complete_after_candidate_read(state: ORMExecuteState) -> Result[Any]:
         assert state.is_select
         candidates = state.invoke_statement().freeze()
-        with review_sessions.begin() as other_tab:
-            completed = complete_review_queue_item(
-                other_tab, review_queue_item_id=old.id, actor_id="learner-tab"
+        with review_sessions() as other_tab:
+            completed = complete_review_queue_item_route(
+                review_queue_item_id=old.id,
+                session=other_tab,
+                current_user=user,
+                settings=Settings(auth_required=True),
             )
-            assert completed is not None and completed.status == "completed"
+            assert completed.id == old.id and completed.status == "completed"
         return candidates()
 
     with review_sessions() as review_tab:
