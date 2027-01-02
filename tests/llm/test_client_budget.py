@@ -626,3 +626,35 @@ def test_failed_provider_call_refunds_budget_reservation() -> None:
         client.complete(mode="practice", prompt="hello", trace_class="formative")
 
     assert client.budget.spent_micro_usd() == 0
+
+
+def test_estimate_cost_does_not_underprice_whitespace_free_or_multibyte_prompts() -> None:
+    """Preflight token estimates must account for character/byte length, not only spaces."""
+    provider = AnthropicProvider(api_key="k", client_factory=lambda _k: object())
+
+    long_no_space = "x" * 40_000
+    no_space_cost = LLMClient._estimate_cost(provider, prompt=long_no_space, max_tokens=1)
+    assert no_space_cost >= (len(long_no_space) // 4) * 3 + 15
+
+    dense_json = '{"k":1},' * 500
+    json_cost = LLMClient._estimate_cost(provider, prompt=dense_json, max_tokens=1)
+    assert json_cost >= (len(dense_json) // 4) * 3 + 15
+
+    cjk_prompt = "学習" * 4_000
+    cjk_cost = LLMClient._estimate_cost(provider, prompt=cjk_prompt, max_tokens=1)
+    assert cjk_cost >= (len(cjk_prompt.encode("utf-8")) // 4) * 3 + 15
+
+
+def test_budget_preflight_blocks_long_whitespace_free_prompt() -> None:
+    """A huge single-token prompt must trip budget preflight instead of pricing as 1 word."""
+    client = _client(global_cap_micro_usd=5_000)
+
+    with pytest.raises(BudgetExceeded):
+        client.complete(
+            mode="study-coach",
+            prompt="a" * 40_000,
+            trace_class="formative",
+            max_tokens=1,
+        )
+
+    assert client.budget.spent_micro_usd() == 0

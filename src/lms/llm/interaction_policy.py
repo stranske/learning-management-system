@@ -64,6 +64,11 @@ RETRIEVAL_QUESTION_BEGIN = "--- BEGIN RETRIEVAL QUESTION ---"
 RETRIEVAL_QUESTION_END = "--- END RETRIEVAL QUESTION ---"
 SOURCE_EXCERPTS_BEGIN = "--- BEGIN SOURCE EXCERPTS ---"
 SOURCE_EXCERPTS_END = "--- END SOURCE EXCERPTS ---"
+MAX_RETRIEVAL_QUESTION_CHARS = 4_000
+MAX_SOURCE_EXCERPT_CHARS = 4_000
+MAX_TOTAL_SOURCE_EXCERPTS_CHARS = 12_000
+_TRUNCATION_SUFFIX = "\n[truncated]"
+_OMITTED_EXCERPTS_NOTICE = "[additional source excerpts omitted due to length limit]"
 _UNTRUSTED_SECTION_DELIMITERS = frozenset(
     {
         RETRIEVAL_QUESTION_BEGIN,
@@ -87,6 +92,17 @@ def _sanitize_untrusted_delimited_text(text: str) -> str:
             continue
         cleaned.append(stripped)
     return "\n".join(cleaned)
+
+
+def _truncate_untrusted_text(text: str, max_chars: int) -> str:
+    """Bound untrusted text to at most ``max_chars`` characters."""
+    if max_chars <= 0:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= len(_TRUNCATION_SUFFIX):
+        return text[:max_chars]
+    return text[: max_chars - len(_TRUNCATION_SUFFIX)].rstrip() + _TRUNCATION_SUFFIX
 
 
 @dataclass(frozen=True)
@@ -275,18 +291,37 @@ def build_policy_prompt(context: InteractionContext, decision: PolicyDecision) -
         f"Authoring method: {context.authoring_method or 'none'}",
     ]
     if context.retrieval_question:
+        bounded_question = _truncate_untrusted_text(
+            _sanitize_untrusted_delimited_text(context.retrieval_question),
+            MAX_RETRIEVAL_QUESTION_CHARS,
+        )
         lines.extend(
             [
                 RETRIEVAL_QUESTION_BEGIN,
-                _sanitize_untrusted_delimited_text(context.retrieval_question),
+                bounded_question,
                 RETRIEVAL_QUESTION_END,
             ]
         )
     if context.source_passages:
         lines.append(SOURCE_EXCERPTS_BEGIN)
+        remaining_chars = MAX_TOTAL_SOURCE_EXCERPTS_CHARS
+        omitted = False
         for locator, excerpt in context.source_passages:
-            lines.append(f"[{locator}]")
-            lines.append(_sanitize_untrusted_delimited_text(excerpt))
+            locator_line = f"[{locator}]"
+            overhead = len(locator_line) + 1
+            if remaining_chars <= overhead:
+                omitted = True
+                break
+            excerpt_budget = min(MAX_SOURCE_EXCERPT_CHARS, remaining_chars - overhead)
+            bounded_excerpt = _truncate_untrusted_text(
+                _sanitize_untrusted_delimited_text(excerpt),
+                excerpt_budget,
+            )
+            lines.append(locator_line)
+            lines.append(bounded_excerpt)
+            remaining_chars -= overhead + len(bounded_excerpt) + 1
+        if omitted:
+            lines.append(_OMITTED_EXCERPTS_NOTICE)
         lines.append(SOURCE_EXCERPTS_END)
     if decision.source_constraints:
         locators = ", ".join(decision.source_constraints)

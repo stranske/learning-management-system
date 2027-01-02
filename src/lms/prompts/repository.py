@@ -36,6 +36,7 @@ from lms.sources.repository import compute_source_hash_for_reference
 logger = logging.getLogger(__name__)
 
 _PROMPT_DRIFT_RANK = {status: index for index, status in enumerate(PROMPT_DRIFT_STATUSES)}
+_SOURCE_DERIVED_AUTHORING_METHODS = frozenset({"imported", "llm-generated"})
 
 
 def create_prompt(
@@ -75,6 +76,22 @@ def create_prompt(
         raise ValueError("prompt target node must be linked to the learning goal")
 
     references = _load_source_references(session, source_reference_ids)
+    if (
+        authoring_method in _SOURCE_DERIVED_AUTHORING_METHODS
+        and target_node.source_reference_id is not None
+    ):
+        target_source = session.get(SourceReference, target_node.source_reference_id)
+        if target_source is None:
+            raise ValueError(
+                f"prompt target node source reference not found: {target_node.source_reference_id}"
+            )
+        if target_source.source_visibility != "public" and target_source.id not in {
+            reference.id for reference in references
+        }:
+            raise ValueError(
+                "source-derived prompts targeting a non-public node must cite the target "
+                "node's source reference"
+            )
     resolved_status = status or "draft"
     if authoring_method == "llm-generated" and resolved_status != "draft":
         raise ValueError("llm-generated prompts must start as draft until human review")

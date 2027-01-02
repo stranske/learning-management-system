@@ -9,6 +9,7 @@ one-line change.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
@@ -28,6 +29,23 @@ from lms.llm.providers import ProviderAdapter, ProviderResponse
 from lms.llm.redaction import RedactionResult, redact_pii
 
 _EPHEMERAL_DEMOTION_THRESHOLD = 0.5
+_TOKEN_CHUNK_RE = re.compile(r"\w+|[^\w\s]")
+
+
+def _estimate_input_tokens(prompt: str) -> int:
+    """Conservatively estimate input tokens beyond whitespace-separated words.
+
+    Combines whitespace word count, alphanumeric/punctuation chunk count, and a
+    UTF-8 byte floor (~4 bytes/token) so whitespace-free, punctuation-dense, or
+    multi-byte passages are not underpriced at budget preflight.
+    """
+    utf8_bytes = len(prompt.encode("utf-8"))
+    return max(
+        1,
+        len(prompt.split()),
+        len(_TOKEN_CHUNK_RE.findall(prompt)),
+        utf8_bytes // 4,
+    )
 
 
 @runtime_checkable
@@ -287,7 +305,7 @@ class LLMClient:
         Falls back to a length-based heuristic so the preflight is meaningful
         even when the adapter does not expose a structured pricing model.
         """
-        input_tokens = max(1, len(prompt.split()))
+        input_tokens = _estimate_input_tokens(prompt)
         # When the caller does not cap output, the provider sends its own
         # ``default_max_tokens`` (1024 for Anthropic), so preflight must project
         # that many output tokens — not a 64-token floor that would let a
