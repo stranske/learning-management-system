@@ -200,8 +200,10 @@ def test_stale_classification_preserves_concurrent_completion(
     daily_cap: int,
     expected_returned: int,
 ) -> None:
-    """Opening Review counts a completion committed after stale candidate selection."""
+    """Opening Review preserves and counts a completion after stale candidate selection."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    paused_at = now - timedelta(days=91)
+    pause_until = now - timedelta(days=90)
     completed_at = now + timedelta(minutes=1)
     monkeypatch.setattr("lms.scheduling.repository.utc_now", lambda: completed_at)
     monkeypatch.setattr("lms.scheduling.service.utc_now", lambda: now)
@@ -211,8 +213,16 @@ def test_stale_classification_preserves_concurrent_completion(
         setup.add_all([user, Learner(id=learner_id, user=user, display_name="Learner")])
         add_knowledge_nodes(setup, "old", "still-pending", "fresh")
         old = seed_new_learning_item(
-            setup, learner_id=learner_id, knowledge_node_id="old", now=now - timedelta(days=90)
+            setup, learner_id=learner_id, knowledge_node_id="old", now=paused_at
         )
+        assert (
+            freeze_due_items_for_pause(
+                setup, learner_id=learner_id, pause_until=pause_until, now=paused_at
+            )
+            == 1
+        )
+        original_log = old.decision_log
+        assert [entry["rule"] for entry in original_log["events"]] == ["pause-freeze"]
         still_pending = seed_new_learning_item(
             setup,
             learner_id=learner_id,
@@ -222,7 +232,6 @@ def test_stale_classification_preserves_concurrent_completion(
         fresh = seed_new_learning_item(
             setup, learner_id=learner_id, knowledge_node_id="fresh", now=now
         )
-        original_log = old.decision_log
 
     def complete_after_candidate_read(state: ORMExecuteState) -> Result[Any]:
         assert state.is_select
@@ -244,23 +253,19 @@ def test_stale_classification_preserves_concurrent_completion(
         event.listen(review_tab, "do_orm_execute", complete_after_candidate_read, once=True)
         html = learner_reviews_app_route(review_tab, learner_id, daily_cap=daily_cap)
 
-    assert "Backlog: <strong>2</strong>" in html
-    assert f"Returned: <strong>{expected_returned}</strong>" in html
-    fresh_completion_action = f'action="/app/learner/reviews/{fresh.id}/complete"'
-    assert (fresh_completion_action in html) == (expected_returned == 1)
-
     with review_sessions() as persisted:
         item = persisted.get(ReviewQueueItem, old.id)
         assert item is not None and item.status == "completed"
         assert item.decision_log == {
             **original_log,
             "events": [
+                *original_log["events"],
                 {
                     "rule": "review-queue-complete",
                     "at": completed_at.isoformat(),
                     "actor_id": "learner-tab",
                     "previous_status": "pending",
-                }
+                },
             ],
         }
         assert item.reason_code == "new-learning"
@@ -293,6 +298,11 @@ def test_stale_classification_preserves_concurrent_completion(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == still_pending.id)
         )
         assert pending_schedule is not None and pending_schedule.schedule_state == "stale"
+
+    assert "Backlog: <strong>2</strong>" in html
+    assert f"Returned: <strong>{expected_returned}</strong>" in html
+    fresh_completion_action = f'action="/app/learner/reviews/{fresh.id}/complete"'
+    assert (fresh_completion_action in html) == (expected_returned == 1)
 
 
 def test_completion_rechecks_item_after_concurrent_stale_classification(
