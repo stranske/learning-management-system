@@ -12,6 +12,7 @@ from lms.prompts.models import AUTHORING_METHODS, Prompt
 from lms.sources.models import SOURCE_VISIBILITIES, SourceReference
 
 _SOURCE_DERIVED_AUTHORING = frozenset({"imported", "llm-generated"})
+_SOURCE_DERIVED_NODE_PROVENANCES = frozenset({"imported", "llm-proposed"})
 
 
 class StudyCoachContextError(ValueError):
@@ -38,11 +39,22 @@ def resolve_study_coach_prompt_context(
                 f"unknown source visibility: {reference.source_visibility!r}"
             )
 
+    target_source, target_source_unverified = _resolve_target_node_source(session, prompt)
+    if target_source is not None and target_source.source_visibility not in SOURCE_VISIBILITIES:
+        raise StudyCoachContextError(
+            f"unknown source visibility: {target_source.source_visibility!r}"
+        )
+
+    requires_redaction = (
+        target_source_unverified
+        or _requires_source_redaction(prompt.source_references)
+        or (target_source is not None and target_source.source_visibility != "public")
+    )
+
     authoring_method = prompt.authoring_method
     retrieval_question = None
     if authoring_method == "human-authored" or (
-        authoring_method in _SOURCE_DERIVED_AUTHORING
-        and not _requires_source_redaction(prompt.source_references)
+        authoring_method in _SOURCE_DERIVED_AUTHORING and not requires_redaction
     ):
         retrieval_question = _latest_prompt_body(prompt)
 
@@ -59,6 +71,27 @@ def resolve_study_coach_prompt_context(
         authoring_method=authoring_method if authoring_method in AUTHORING_METHODS else None,
         source_passages=tuple(passages),
     )
+
+
+def _resolve_target_node_source(
+    session: Session,
+    prompt: Prompt,
+) -> tuple[SourceReference | None, bool]:
+    """Return ``(target_source, unverified)`` for the prompt's target node."""
+    target = getattr(prompt, "target_node", None)
+    if target is None:
+        return None, False
+    source_id = getattr(target, "source_reference_id", None)
+    if source_id is None:
+        provenance = getattr(target, "provenance", None)
+        return None, provenance in _SOURCE_DERIVED_NODE_PROVENANCES
+    for reference in prompt.source_references:
+        if getattr(reference, "id", None) == source_id:
+            return reference, False
+    target_source = session.get(SourceReference, source_id)
+    if target_source is None:
+        return None, True
+    return target_source, False
 
 
 def _latest_prompt_body(prompt: Prompt) -> str | None:

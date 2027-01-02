@@ -353,3 +353,89 @@ def test_version_prompt_rejects_direct_published_status(
             actor_id="user:alice",
             status="published",
         )
+
+
+@pytest.mark.parametrize("authoring_method", ["imported", "llm-generated"])
+def test_source_derived_prompt_must_cite_local_only_target_node_source(
+    api_client: tuple[TestClient, Session],
+    authoring_method: str,
+) -> None:
+    """Source-derived prompts on a local-only node cannot cite only a different public source."""
+    client, session = api_client
+    local_source = create_source_reference(
+        session,
+        source_type="internal-note",
+        stable_locator="docs/private/local-node-993.md",
+        content="private local note backing target node",
+        actor_id="user:alice",
+        source_visibility="local-only",
+    )
+    public_source = create_source_reference(
+        session,
+        source_type="url",
+        stable_locator="https://example.test/public-993",
+        content="public reference",
+        actor_id="user:alice",
+        source_visibility="public",
+    )
+    local_node = create_knowledge_node(
+        session,
+        title="Local-only backed concept",
+        knowledge_type="conceptual",
+        scope="personal",
+        status="published",
+        actor_id="user:alice",
+        provenance="imported",
+        source_reference_id=local_source.id,
+        description="Local-only imported excerpt",
+    )
+    learner = create_learner_for_user(
+        session,
+        user_id="user-alice-993",
+        display_name="Alice",
+    )
+    goal = create_learning_goal(
+        session,
+        learner_id=learner.id,
+        title="Local-only goal",
+        knowledge_type="conceptual",
+        target_node_ids=[local_node.id],
+        ownership_scope="personal",
+    )
+    session.commit()
+
+    base_ids = {"node_id": local_node.id, "goal_id": goal.id, "source_id": public_source.id}
+    rejected = client.post(
+        "/prompts",
+        json=_prompt_payload(
+            base_ids,
+            authoring_method=authoring_method,
+            status="draft",
+            body="Question derived from local-only node text",
+        ),
+    )
+    assert rejected.status_code == 422, rejected.text
+    assert "target node's source reference" in rejected.json()["detail"]
+
+    accepted_with_local_link = client.post(
+        "/prompts",
+        json=_prompt_payload(
+            base_ids,
+            authoring_method=authoring_method,
+            status="draft",
+            source_reference_ids=[public_source.id, local_source.id],
+            body="Question citing both public and local-only backing source",
+        ),
+    )
+    assert accepted_with_local_link.status_code == 201, accepted_with_local_link.text
+
+    accepted_human = client.post(
+        "/prompts",
+        json=_prompt_payload(
+            base_ids,
+            authoring_method="human-authored",
+            status="draft",
+            body="Human-authored question on local-only node citing public source",
+        ),
+    )
+    assert accepted_human.status_code == 201, accepted_human.text
