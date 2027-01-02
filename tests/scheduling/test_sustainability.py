@@ -190,8 +190,15 @@ def test_stale_item_updates_linked_review_schedule(db_session: Session) -> None:
 
 
 @pytest.mark.parametrize("preload_item", [False, True], ids=["fresh-session", "cached-item"])
+@pytest.mark.parametrize(
+    ("daily_cap", "expected_returned"), [(1, 0), (2, 1)], ids=["cap-filled", "one-slot-left"]
+)
 def test_stale_classification_preserves_concurrent_completion(
-    review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch, preload_item: bool
+    review_sessions: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+    preload_item: bool,
+    daily_cap: int,
+    expected_returned: int,
 ) -> None:
     """Opening Review counts a completion committed after stale candidate selection."""
     now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
@@ -212,7 +219,9 @@ def test_stale_classification_preserves_concurrent_completion(
             knowledge_node_id="still-pending",
             now=now - timedelta(days=90),
         )
-        seed_new_learning_item(setup, learner_id=learner_id, knowledge_node_id="fresh", now=now)
+        fresh = seed_new_learning_item(
+            setup, learner_id=learner_id, knowledge_node_id="fresh", now=now
+        )
         original_log = old.decision_log
 
     def complete_after_candidate_read(state: ORMExecuteState) -> Result[Any]:
@@ -233,7 +242,12 @@ def test_stale_classification_preserves_concurrent_completion(
             cached = review_tab.get(ReviewQueueItem, old.id)
             assert cached is not None and cached.status == "pending"
         event.listen(review_tab, "do_orm_execute", complete_after_candidate_read, once=True)
-        html = learner_reviews_app_route(review_tab, learner_id, daily_cap=1)
+        html = learner_reviews_app_route(review_tab, learner_id, daily_cap=daily_cap)
+
+    assert "Backlog: <strong>2</strong>" in html
+    assert f"Returned: <strong>{expected_returned}</strong>" in html
+    fresh_completion_action = f'action="/app/learner/reviews/{fresh.id}/complete"'
+    assert (fresh_completion_action in html) == (expected_returned == 1)
 
     with review_sessions() as persisted:
         item = persisted.get(ReviewQueueItem, old.id)
@@ -279,9 +293,6 @@ def test_stale_classification_preserves_concurrent_completion(
             select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == still_pending.id)
         )
         assert pending_schedule is not None and pending_schedule.schedule_state == "stale"
-
-    assert "Backlog: <strong>2</strong>" in html
-    assert "No due review items." in html
 
 
 def test_completion_rechecks_item_after_concurrent_stale_classification(
