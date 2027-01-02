@@ -258,6 +258,43 @@ def test_stale_classification_preserves_concurrent_completion(
         assert overview.items == []
 
 
+def test_completion_rechecks_item_after_concurrent_stale_classification(
+    review_sessions: sessionmaker[Session],
+) -> None:
+    """A completion request uses the classification committed after its initial read."""
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=utc_now().tzinfo)
+    learner_id = "learner-classified-first"
+    with review_sessions.begin() as setup:
+        add_knowledge_nodes(setup, "old")
+        item = seed_new_learning_item(
+            setup, learner_id=learner_id, knowledge_node_id="old", now=now - timedelta(days=90)
+        )
+
+    with review_sessions() as completion_tab:
+        cached = completion_tab.get(ReviewQueueItem, item.id)
+        assert cached is not None and cached.reason_code == "new-learning"
+        with review_sessions.begin() as review_tab:
+            assert (
+                classify_stale_review_queue_items(review_tab, learner_id=learner_id, now=now) == 1
+            )
+
+        with pytest.raises(ValueError, match="only due-review and new-learning"):
+            complete_review_queue_item(
+                completion_tab, review_queue_item_id=item.id, actor_id="completion-tab"
+            )
+        completion_tab.rollback()
+
+    with review_sessions() as persisted:
+        classified = persisted.get(ReviewQueueItem, item.id)
+        assert classified is not None and classified.status == "pending"
+        assert classified.reason_code == "stale"
+        assert [event["rule"] for event in classified.decision_log["events"]] == ["mark-stale"]
+        schedule = persisted.scalar(
+            select(ReviewSchedule).where(ReviewSchedule.review_queue_item_id == item.id)
+        )
+        assert schedule is not None and schedule.schedule_state == "stale"
+
+
 def test_daily_cap_counts_completion_when_queue_item_is_already_loaded(
     review_sessions: sessionmaker[Session], monkeypatch: pytest.MonkeyPatch
 ) -> None:
